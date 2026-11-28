@@ -1,4 +1,5 @@
 mod apple_billing;
+mod billing_attempts;
 
 #[allow(unused_imports)]
 use axum::{
@@ -3283,6 +3284,7 @@ async fn stripe_api_post(path: &str, params: Vec<(String, String)>) -> Result<se
         .post(format!("https://api.stripe.com/v1/{}", path))
         .basic_auth(secret_key, Option::<String>::None)
         .form(&params)
+        .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| format!("Stripe request failed: {}", e))?;
@@ -3335,8 +3337,8 @@ async fn create_checkout_session(
     user: AuthenticatedUser,
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<CheckoutSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let row: Option<(bool, String)> = sqlx::query_as(
-        "SELECT subscription_in_progress, email FROM users_with_billing_plan WHERE id = ?"
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT email FROM users WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3349,19 +3351,12 @@ async fn create_checkout_session(
         )
     })?;
 
-    let Some((subscription_in_progress, email)) = row else {
+    let Some(email) = row else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse { error: "ユーザーが見つかりません".to_string() }),
         ));
     };
-
-    if subscription_in_progress {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse { error: "already_premium".to_string() }),
-        ));
-    }
 
     let price_id = get_stripe_premium_price_id();
     if price_id.is_empty() {
@@ -3387,9 +3382,16 @@ async fn create_checkout_session(
         )
     })?;
 
+    let user_id = user.user_id as i64;
+    let attempt = billing_attempts::attempt_id();
+    let now = Utc::now().timestamp();
+    let expires_at = now + 32 * 60;
+    billing_attempts::acquire(&pool, user_id, "stripe", &attempt, Some(now + 90)).await?;
+
     let frontend_url = get_frontend_url();
     let mut params = vec![
         ("mode".to_string(), "subscription".to_string()),
+        ("expires_at".to_string(), expires_at.to_string()),
         ("line_items[0][price]".to_string(), price_id),
         ("line_items[0][quantity]".to_string(), "1".to_string()),
         ("client_reference_id".to_string(), user.user_id.to_string()),
@@ -3425,21 +3427,24 @@ async fn create_checkout_session(
         }
     }
 
-    let session = session_result.map_err(|e| {
-        eprintln!("[CreateCheckoutSession] Stripe error: {}", e);
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse { error: "決済セッションの作成に失敗しました".to_string() }),
-        )
+    // The Checkout URL is never returned unless its session is recorded under the reservation.
+    // If creation fails, no client can open the unpublished session.
+    let session = match session_result {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("[CreateCheckoutSession] Stripe error: {err}");
+            billing_attempts::release_attempt(&pool, user_id, "stripe", &attempt)
+                .await.map_err(billing_attempts::database_error)?;
+            return Err(billing_attempts::error(StatusCode::BAD_GATEWAY, "決済セッションの作成に失敗しました"));
+        }
+    };
+    let session_id = session["id"].as_str().ok_or_else(|| {
+        billing_attempts::error(StatusCode::BAD_GATEWAY, "決済セッションの作成に失敗しました")
     })?;
-
     let url = session["url"].as_str().ok_or_else(|| {
-        eprintln!("[CreateCheckoutSession] Stripe response missing url: {:?}", session);
-        (
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse { error: "決済セッションの作成に失敗しました".to_string() }),
-        )
+        billing_attempts::error(StatusCode::BAD_GATEWAY, "決済セッションの作成に失敗しました")
     })?;
+    billing_attempts::attach_checkout(&pool, user_id, &attempt, session_id, expires_at).await?;
 
     Ok(Json(CheckoutSessionResponse { url: url.to_string() }))
 }
@@ -3568,22 +3573,22 @@ async fn revoke_premium_access(pool: &Pool<Sqlite>, user_id: i64, now: &str) -> 
 }
 
 // checkout.session.completedを処理: user_id・customer_id・subscription_idを紐付けてsubscriptionsに保存する
-async fn handle_checkout_session_completed(pool: &Pool<Sqlite>, session: &serde_json::Value) {
+async fn handle_checkout_session_completed(pool: &Pool<Sqlite>, session: &serde_json::Value) -> Result<(), sqlx::Error> {
     let Some(user_id) = session["client_reference_id"].as_str().and_then(|s| s.parse::<i64>().ok()) else {
         eprintln!("[StripeWebhook] checkout.session.completed missing client_reference_id: {:?}", session);
-        return;
+        return Ok(());
     };
     let Some(customer_id) = session["customer"].as_str() else {
         eprintln!("[StripeWebhook] checkout.session.completed missing customer: {:?}", session);
-        return;
+        return Ok(());
     };
     let Some(subscription_id) = session["subscription"].as_str() else {
         // mode=subscription以外、またはサブスクリプション未確定のセッションは対象外
-        return;
+        return Ok(());
     };
 
     let now = Utc::now().to_rfc3339();
-    let result = sqlx::query(
+    sqlx::query(
         r#"
         INSERT INTO subscriptions (user_id, provider, provider_customer_id, provider_subscription_id, status, created_at, updated_at)
         VALUES (?, 'stripe', ?, ?, 'active', ?, ?)
@@ -3599,16 +3604,13 @@ async fn handle_checkout_session_completed(pool: &Pool<Sqlite>, session: &serde_
     .bind(&now)
     .bind(&now)
     .execute(pool)
-    .await;
+    .await?;
 
-    if let Err(e) = result {
-        eprintln!("[StripeWebhook] Failed to upsert subscription from checkout.session.completed: {}", e);
-        return;
+    grant_premium_access(pool, user_id, &now).await?;
+    if let Some(session_id) = session["id"].as_str() {
+        billing_attempts::finish_checkout(pool, session_id).await?;
     }
-
-    if let Err(e) = grant_premium_access(pool, user_id, &now).await {
-        eprintln!("[StripeWebhook] Failed to grant premium access: {}", e);
-    }
+    Ok(())
 }
 
 // customer.subscription.created/updatedを処理: ステータス・期間終了日時を反映し、users.planを同期する
@@ -3785,7 +3787,19 @@ async fn stripe_webhook(
     let data = &event["data"]["object"];
 
     match event_type {
-        "checkout.session.completed" => handle_checkout_session_completed(&pool, data).await,
+        "checkout.session.completed" => handle_checkout_session_completed(&pool, data)
+            .await.map_err(|err| {
+                eprintln!("[StripeWebhook] Checkout completion: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?,
+        "checkout.session.expired" => {
+            if let Some(session_id) = data["id"].as_str() {
+                billing_attempts::finish_checkout(&pool, session_id).await.map_err(|err| {
+                    eprintln!("[StripeWebhook] Checkout expiration: {err}");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?;
+            }
+        }
         "customer.subscription.created" | "customer.subscription.updated" => {
             handle_subscription_updated(&pool, data).await
         }
@@ -3945,6 +3959,10 @@ async fn delete_account(
     sqlx::query("DELETE FROM select_options WHERE user_id = ?")
         .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
     sqlx::query("DELETE FROM stay_select_options WHERE user_id = ?")
+        .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
+    sqlx::query("DELETE FROM billing_attempts WHERE user_id = ?")
+        .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
+    sqlx::query("DELETE FROM apple_purchase_tokens WHERE user_id = ?")
         .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
     sqlx::query("DELETE FROM apple_billing_accounts WHERE user_id = ?")
         .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
@@ -8690,6 +8708,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/billing/create-portal-session", post(create_portal_session))
         .route("/billing/webhook", post(stripe_webhook))
         .route("/billing/apple/prepare", post(apple_billing::prepare))
+        .route("/billing/apple/cancel", post(apple_billing::cancel))
         .route("/billing/apple/sync", post(apple_billing::sync_purchase))
         .route("/billing/apple/notifications", post(apple_billing::notification))
         .route("/auth/profile", get(get_profile).put(update_profile))
@@ -9813,6 +9832,7 @@ async fn init_db(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await?;
 
+    billing_attempts::init(pool).await?;
     apple_billing::init(pool).await?;
 
     // updated_atをDBトリガーで自動更新する

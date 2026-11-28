@@ -42,11 +42,15 @@ public class GenBGTAppleBillingModule: Module {
 
     AsyncFunction("purchase") { (productId: String, accountToken: String) async throws -> [String: String] in
       guard let token = UUID(uuidString: accountToken),
-            let product = try await Product.products(for: [productId]).first,
+            let product = try? await Product.products(for: [productId]).first,
             product.type == .autoRenewable else {
-        throw BillingError.productUnavailable
+        return ["state": "not_started"]
       }
-      return try await Self.purchase(product, token: token)
+      do {
+        return try await Self.purchase(product, token: token)
+      } catch StoreKitError.userCancelled {
+        return ["state": "cancelled"]
+      }
     }
 
     AsyncFunction("purchases") { (restore: Bool) async throws -> [[String: String]] in
@@ -112,6 +116,5 @@ public class GenBGTAppleBillingModule: Module {
 }
 
 private enum BillingError: Error {
-  case productUnavailable
   case unverified
 }

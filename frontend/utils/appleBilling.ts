@@ -11,7 +11,7 @@ export type ApplePurchase = {
 
 type PurchaseResult =
   | ({ state: 'purchased' } & ApplePurchase)
-  | { state: 'pending' | 'cancelled' };
+  | { state: 'pending' | 'cancelled' | 'not_started' };
 
 export const appleBilling = Platform.OS === 'ios' ? requireOptionalNativeModule<{
   displayPrice(productId: string): Promise<string | null>;
@@ -28,11 +28,13 @@ async function billingRequest(path: string, body?: object) {
     method: 'POST',
     ...(body && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
-  const data = await response.json();
+  const data = response.status === 204 ? null : await response.json();
   if (!response.ok) {
     switch (data.error) {
       case 'already_premium':
         throw new Error('契約中または支払い確認中の購読があります。');
+      case 'purchase_in_progress':
+        throw new Error('別の購入手続きが進行中です。承認待ちの購入を確認するか、時間をおいてお試しください。');
       case 'apple_purchase_account_mismatch':
         throw new Error('購入時に使ったGenBGTアカウントでログインしてください。');
       default:
@@ -44,6 +46,10 @@ async function billingRequest(path: string, body?: object) {
 
 export async function prepareApplePurchase(): Promise<{ productId: string; appAccountToken: string }> {
   return billingRequest('/billing/apple/prepare');
+}
+
+export async function cancelApplePurchase(appAccountToken: string) {
+  await billingRequest('/billing/apple/cancel', { appAccountToken });
 }
 
 export async function syncApplePurchase(purchase: ApplePurchase) {

@@ -1,4 +1,4 @@
-use super::{AuthenticatedUser, ErrorResponse};
+use super::{billing_attempts, AuthenticatedUser, ErrorResponse};
 use axum::{extract::Extension, http::StatusCode, Json};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -241,27 +241,34 @@ pub(super) async fn prepare(
     Extension(pool): Extension<Db>,
 ) -> Result<Json<Value>, ApiError> {
     let config = AppleConfig::get()?;
-    let has_subscription: bool = sqlx::query_scalar(
-        "SELECT subscription_in_progress FROM users_with_billing_plan WHERE id = ?",
-    )
-    .bind(user.user_id as i64)
-    .fetch_one(&pool)
-    .await
-    .map_err(database_error)?;
-    if has_subscription {
-        return Err(error(StatusCode::CONFLICT, "already_premium"));
-    }
-    let token: String = sqlx::query_scalar(
-        "INSERT INTO apple_billing_accounts (user_id) VALUES (?)
-         ON CONFLICT(user_id) DO UPDATE SET user_id = excluded.user_id RETURNING token",
-    )
-    .bind(user.user_id as i64)
-    .fetch_one(&pool)
-    .await
-    .map_err(database_error)?;
+    let user_id = user.user_id as i64;
+    let token = billing_attempts::attempt_id();
+    billing_attempts::acquire(&pool, user_id, "apple", &token, None).await?;
     Ok(Json(
         json!({"productId": config.product_id, "appAccountToken": token}),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CancelPurchase {
+    app_account_token: String,
+}
+
+pub(super) async fn cancel(
+    user: AuthenticatedUser,
+    Extension(pool): Extension<Db>,
+    Json(payload): Json<CancelPurchase>,
+) -> Result<StatusCode, ApiError> {
+    billing_attempts::release_attempt(
+        &pool,
+        user.user_id as i64,
+        "apple",
+        &payload.app_account_token,
+    )
+    .await
+    .map_err(database_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub(super) async fn sync_purchase(
@@ -303,7 +310,7 @@ async fn owner_for_transaction(
     let Some(token) = &transaction.app_account_token else {
         return Ok(None);
     };
-    sqlx::query_scalar("SELECT user_id FROM apple_billing_accounts WHERE token = lower(?)")
+    sqlx::query_scalar("SELECT user_id FROM apple_billing_owners WHERE token = lower(?)")
         .bind(token)
         .fetch_optional(pool)
         .await
@@ -327,7 +334,7 @@ async fn save_subscription(
     let result = sqlx::query(
         "INSERT INTO subscriptions (user_id, provider, provider_subscription_id, status,
             current_period_end, cancel_at_period_end, created_at, updated_at)
-         SELECT user_id, 'apple', ?, ?, ?, ?, ?, ? FROM apple_billing_accounts WHERE user_id = ? AND token = lower(?)
+         SELECT user_id, 'apple', ?, ?, ?, ?, ?, ? FROM apple_billing_owners WHERE user_id = ? AND token = lower(?)
          ON CONFLICT(provider, provider_subscription_id) DO UPDATE SET
             status = excluded.status, current_period_end = excluded.current_period_end,
             cancel_at_period_end = excluded.cancel_at_period_end, updated_at = excluded.updated_at
@@ -339,7 +346,7 @@ async fn save_subscription(
     .execute(pool).await.map_err(database_error)?;
     if result.rows_affected() == 0 {
         let already_synced: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM subscriptions s JOIN apple_billing_accounts a ON a.user_id = s.user_id
+            "SELECT EXISTS(SELECT 1 FROM subscriptions s JOIN apple_billing_owners a ON a.user_id = s.user_id
              WHERE s.user_id = ? AND a.token = lower(?) AND s.provider = 'apple' AND s.provider_subscription_id = ?)",
         ).bind(user_id).bind(&transaction.app_account_token).bind(&key)
             .fetch_one(pool).await.map_err(database_error)?;
@@ -349,6 +356,13 @@ async fn save_subscription(
                 "apple_purchase_account_mismatch",
             ));
         }
+    }
+    if let Some(token) = &transaction.app_account_token {
+        // Only this verified attempt may release its reservation. Restoring a
+        // different or older purchase cannot release a pending attempt.
+        billing_attempts::release_attempt(pool, user_id, "apple", &token.to_lowercase())
+            .await
+            .map_err(database_error)?;
     }
     Ok(())
 }
@@ -472,6 +486,13 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "CREATE VIEW IF NOT EXISTS apple_billing_owners AS
+         SELECT token, user_id FROM apple_billing_accounts
+         UNION ALL SELECT token, user_id FROM apple_purchase_tokens",
+    )
+    .execute(pool)
+    .await?;
     // Keep the existing Stripe/admin plan separate. Apple access expires by time
     // even during a server-notification outage.
     sqlx::query(
@@ -550,7 +571,23 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
+        let pending = billing_attempts::attempt_id();
+        billing_attempts::acquire(&pool, 1, "apple", &pending, None)
+            .await
+            .unwrap();
         save_subscription(&pool, 1, &subscription).await.unwrap();
+        let reservation = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT attempt_id FROM billing_attempts WHERE user_id = 1",
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(reservation().await.as_deref(), Some(pending.as_str()));
+        subscription.transaction.app_account_token = Some(pending);
+        save_subscription(&pool, 1, &subscription).await.unwrap();
+        assert_eq!(reservation().await, None);
         assert_eq!(plan().await, "premium");
 
         subscription.status = "revoked";

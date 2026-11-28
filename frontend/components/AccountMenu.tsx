@@ -8,7 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
-import { appleBilling, appleSubscriptionManagementUrl, prepareApplePurchase, syncApplePurchase } from '../utils/appleBilling';
+import { appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, prepareApplePurchase, syncApplePurchase } from '../utils/appleBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -126,15 +126,22 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
           showAlert('復元できる購入がありません');
           return;
         }
-        for (const purchase of new Map(purchases.map(item => [item.id, item])).values()) {
-          await syncApplePurchase(purchase);
+        const uniquePurchases = new Map(purchases.map(item => [item.id, item]));
+        const results = await Promise.allSettled(Array.from(uniquePurchases.values(), syncApplePurchase));
+        if (results.some(result => result.status === 'fulfilled')) {
+          await fetchPlanStatus();
+          showAlert('Appleの購入情報を確認しました');
+        } else {
+          const first = results[0];
+          throw first.status === 'rejected' ? first.reason : new Error('購入情報を復元できませんでした。');
         }
-        await fetchPlanStatus();
-        showAlert('Appleの購入情報を確認しました');
       } else {
         const { productId, appAccountToken } = await prepareApplePurchase();
         const purchase = await appleBilling.purchase(productId, appAccountToken);
-        if (purchase.state === 'pending') {
+        if (purchase.state === 'cancelled' || purchase.state === 'not_started') {
+          await cancelApplePurchase(appAccountToken);
+          if (purchase.state === 'not_started') showAlert('購入を開始できませんでした。時間をおいてお試しください。');
+        } else if (purchase.state === 'pending') {
           showAlert('購入の承認待ちです', '承認後にプレミアムが有効になります。');
         } else if (purchase.state === 'purchased') {
           await syncApplePurchase(purchase);
@@ -198,7 +205,11 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       setCheckoutLoading(true);
       const response = await authenticatedFetch(getApiUrl('/billing/create-checkout-session'), { method: 'POST' });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error === 'already_premium' ? '契約中または支払い確認中の購読があります' : '決済ページの作成に失敗しました');
+      if (!response.ok) {
+        if (data.error === 'already_premium') throw new Error('契約中または支払い確認中の購読があります');
+        if (data.error === 'purchase_in_progress') throw new Error('別の購入手続きが進行中です。Stripeの購入画面が開いていれば、そちらから続けてください。');
+        throw new Error('決済ページの作成に失敗しました');
+      }
       await openBillingUrl(data.url);
     } catch (error: any) {
       showAlert('エラー', error.message);

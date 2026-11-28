@@ -82,3 +82,9 @@ GenBGT is a personal schedule and travel-expense organizer. It does not provide 
 4. StoreKitを組み込んだ新しいiOSビルドをTestFlightに配信し、実機で確認します。TestFlightのアプリ内課金はSandboxで処理されます。XcodeのローカルStoreKit取引はApp Store Server APIで照会できないため、サーバーへの購入反映の確認にはSandboxを使用します。
 5. 「アカウント」から月額表示、購入、購入の復元、Appleの購読管理を確認します。同じGenBGTアカウントでWebにログインしてプレミアムが有効であること、別のアカウントでは同じ購入を復元できないこと、Stripe会員はiOSで再購入せず使えることを確認します。Sandboxで更新、解約後の有効期限、返金、支払い失敗、退会前の購読管理案内も確認します。
 6. 初回商品と購読グループをアプリビルドと同じ審査提出に含めます。審査メモには「アカウント」から購入・復元に進む手順、Web契約でも同じGenBGTアカウントで権限が有効になること、課金通知の利用を記載します。
+
+### 決済の同時開始を防ぐ運用
+
+- Stripe Checkoutの通知に `checkout.session.completed` と `checkout.session.expired` を含めます。公開済みのCheckoutは作成から約32分で失効し、通知が届かなかった場合も、次回の購入開始時にStripeへ失効を照会します。
+- Appleの購入シートでキャンセルした場合は購入枠を解除します。承認待ちや結果不明の場合は、検証済み取引が同期されるまで枠を保持します。承認の否認などで取引が届かず解除できない場合は、サポートでApple側の状態を確認し、承認も請求も発生しないと確認できた場合にだけ枠を解除します。
+- 初回導入時は、新しい購入処理を有効にする前に、旧コードで発行済みのStripe Checkoutが完了または失効していることを確認します。新しい処理では、購入枠に紐付いたCheckoutだけを利用者に返します。
