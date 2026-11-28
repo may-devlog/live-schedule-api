@@ -1,5 +1,5 @@
 // app/settings/delete-account.tsx - 退会（アカウント削除）
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   View,
   Text,
@@ -9,11 +9,13 @@ import {
   Alert,
   ScrollView,
   Platform,
+  Linking,
   ActivityIndicator,
 } from "react-native";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { authenticatedFetch, getApiUrl } from "../../utils/api";
+import { appleSubscriptionManagementUrl } from "../../utils/appleBilling";
 import { useAuth } from "../../contexts/AuthContext";
 import { AppHeader } from "../../components/GenBGTBrand";
 import { AppTabBar } from "../../components/AppTabBar";
@@ -26,6 +28,14 @@ export default function DeleteAccountScreen() {
   const styles = getStyles(colors);
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [hasAppleSubscription, setHasAppleSubscription] = useState(false);
+
+  useEffect(() => {
+    authenticatedFetch(getApiUrl("/auth/plan-status"))
+      .then(async response => {
+        if (response.ok) setHasAppleSubscription(Boolean((await response.json()).has_apple_subscription));
+      }).catch(() => {});
+  }, []);
 
   const showAlert = (title: string, message: string) => {
     if (Platform.OS === "web") {
@@ -64,7 +74,8 @@ export default function DeleteAccountScreen() {
       showAlert("エラー", "パスワードを入力してください");
       return;
     }
-    const message = "本当に退会しますか？全てのスケジュール・交通・宿泊のデータが削除され、復元することはできません。";
+    const message = "本当に退会しますか？全てのスケジュール・交通・宿泊のデータが削除され、復元することはできません。"
+      + (hasAppleSubscription ? "\n\nAppleの購読は退会後も自動更新されます。解約はAppleの購読管理から行ってください。" : "");
     if (Platform.OS === "web") {
       if (window.confirm(message)) deleteAccount();
     } else {
@@ -98,6 +109,17 @@ export default function DeleteAccountScreen() {
             削除されたデータを復元することはできません。あらかじめご了承のうえ、手続きを行ってください。
           </Text>
         </View>
+
+        {(hasAppleSubscription || Platform.OS === "ios") && (
+          <View style={styles.warningBox}>
+            <Text style={styles.warningText}>Apple経由で登録した場合、退会後も購読は自動更新されます。退会前にAppleの購読管理で解約してください。</Text>
+            <TouchableOpacity onPress={() => Linking.openURL(appleSubscriptionManagementUrl).catch(() => {
+              showAlert("購読管理を開けませんでした", "Apple Accountの設定からサブスクリプションを管理してください。");
+            })}>
+              <Text style={styles.backLinkText}>Appleの購読管理を開く</Text>
+            </TouchableOpacity>
+          </View>
+        )}
 
         <Text style={styles.label}>確認のためパスワードを入力してください</Text>
         <TextInput

@@ -1,3 +1,5 @@
+mod apple_billing;
+
 #[allow(unused_imports)]
 use axum::{
     body::Bytes,
@@ -459,9 +461,8 @@ mod schedule_import_tests {
     #[tokio::test]
     async fn schedule_import_rejects_free_plan_before_external_requests() {
         let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
-        sqlx::query("CREATE TABLE users (id INTEGER PRIMARY KEY, plan TEXT NOT NULL, trial_started_at TEXT)")
-            .execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO users (id, plan, trial_started_at) VALUES (1, 'free', NULL)")
+        super::init_db(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, email, password_hash, plan) VALUES (1, 'test@example.com', 'unused', 'free')")
             .execute(&pool).await.unwrap();
         let result = preview_schedule_import(
             AuthenticatedUser { user_id: 1 },
@@ -612,7 +613,7 @@ fn has_paid_access(plan: &str, trial_started_at: Option<&str>) -> bool {
 // 指定ユーザーのplanとtrial_started_atを取得する
 // （過去アーカイブの閲覧制限など、user_idしか持たないハンドラでのプラン判定に使う）
 async fn fetch_user_plan(pool: &Pool<Sqlite>, user_id: i32) -> Result<(String, Option<String>), sqlx::Error> {
-    sqlx::query_as("SELECT plan, trial_started_at FROM users WHERE id = ?")
+    sqlx::query_as("SELECT billing_plan, trial_started_at FROM users_with_billing_plan WHERE id = ?")
         .bind(user_id as i64)
         .fetch_one(pool)
         .await
@@ -637,7 +638,7 @@ async fn resolve_active_share_owner(
     share_id: &str,
 ) -> Result<i64, (StatusCode, Json<ErrorResponse>)> {
     let row: Option<(i64, i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, sharing_enabled, plan, trial_started_at FROM users WHERE share_id = ?"
+        "SELECT id, sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE share_id = ?"
     )
     .bind(share_id)
     .fetch_optional(pool)
@@ -2965,7 +2966,7 @@ async fn toggle_sharing(
     
     // まず、ユーザーが存在するか確認（全カラムを取得してデバッグ）
     let user_row_full: Option<(i64, String, Option<String>, i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, email, share_id, sharing_enabled, plan, trial_started_at FROM users WHERE id = ?"
+        "SELECT id, email, share_id, sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3056,7 +3057,7 @@ async fn toggle_travel_sharing(
     Json(payload): Json<ToggleSharingRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let row: Option<(i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT sharing_enabled, plan, trial_started_at FROM users WHERE id = ?"
+        "SELECT sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3141,8 +3142,8 @@ async fn get_plan_status(
     user: AuthenticatedUser,
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let row: Option<(String, Option<String>, i32, Option<String>)> = sqlx::query_as(
-        "SELECT plan, premium_started_at, trial_used, trial_started_at FROM users WHERE id = ?"
+    let row: Option<(String, Option<String>, i32, Option<String>, bool, bool)> = sqlx::query_as(
+        "SELECT billing_plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress FROM users_with_billing_plan WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3157,7 +3158,7 @@ async fn get_plan_status(
         )
     })?;
 
-    let Some((plan, premium_started_at, trial_used, trial_started_at)) = row else {
+    let Some((plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress)) = row else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -3184,7 +3185,10 @@ async fn get_plan_status(
         "premium_started_at": premium_started_at,
         "trial_used": trial_used != 0,
         "trial_started_at": trial_started_at,
-        "has_stripe_subscription": has_stripe_subscription
+        "has_stripe_subscription": has_stripe_subscription,
+        "has_apple_subscription": has_apple_subscription,
+        "subscription_in_progress": subscription_in_progress,
+        "apple_product_id": apple_billing::product_id()
     })))
 }
 
@@ -3194,7 +3198,7 @@ async fn start_trial(
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let row: Option<(String, i32)> = sqlx::query_as(
-        "SELECT plan, trial_used FROM users WHERE id = ?"
+        "SELECT billing_plan, trial_used FROM users_with_billing_plan WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3331,8 +3335,8 @@ async fn create_checkout_session(
     user: AuthenticatedUser,
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<CheckoutSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT plan, email FROM users WHERE id = ?"
+    let row: Option<(bool, String)> = sqlx::query_as(
+        "SELECT subscription_in_progress, email FROM users_with_billing_plan WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3345,14 +3349,14 @@ async fn create_checkout_session(
         )
     })?;
 
-    let Some((plan, email)) = row else {
+    let Some((subscription_in_progress, email)) = row else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse { error: "ユーザーが見つかりません".to_string() }),
         ));
     };
 
-    if plan == "premium" {
+    if subscription_in_progress {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse { error: "already_premium".to_string() }),
@@ -3942,6 +3946,8 @@ async fn delete_account(
         .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
     sqlx::query("DELETE FROM stay_select_options WHERE user_id = ?")
         .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
+    sqlx::query("DELETE FROM apple_billing_accounts WHERE user_id = ?")
+        .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
     sqlx::query("DELETE FROM subscriptions WHERE user_id = ?")
         .bind(user.user_id as i64).execute(&mut *tx).await.map_err(|_| delete_failed())?;
     sqlx::query("DELETE FROM schedules WHERE user_id = ?")
@@ -3960,7 +3966,7 @@ async fn get_shared_profile(
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let row: Option<(Option<String>, Option<String>, i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT avatar_data_url, display_name, sharing_enabled, plan, trial_started_at FROM users WHERE share_id = ?"
+        "SELECT avatar_data_url, display_name, sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE share_id = ?"
     )
     .bind(&share_id)
     .fetch_optional(&pool)
@@ -3996,7 +4002,7 @@ async fn search_shared_user(
     }
 
     let row: Option<(String, Option<String>, Option<String>, String, Option<String>)> = sqlx::query_as(
-        "SELECT share_id, avatar_data_url, display_name, plan, trial_started_at FROM users WHERE share_id = ? AND sharing_enabled = 1"
+        "SELECT share_id, avatar_data_url, display_name, billing_plan, trial_started_at FROM users_with_billing_plan WHERE share_id = ? AND sharing_enabled = 1"
     )
     .bind(user_id)
     .fetch_optional(&pool)
@@ -4330,7 +4336,7 @@ async fn get_shared_schedules(
 ) -> Result<Json<Vec<PublicSchedule>>, (StatusCode, Json<ErrorResponse>)> {
     // share_idからユーザーIDを取得
     let user_row: Option<(i64, i32, i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, sharing_enabled, travel_sharing_enabled, plan, trial_started_at FROM users WHERE share_id = ?"
+        "SELECT id, sharing_enabled, travel_sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE share_id = ?"
     )
     .bind(&share_id)
     .fetch_optional(&pool)
@@ -4426,7 +4432,7 @@ async fn get_shared_schedule(
 ) -> Result<Json<PublicSchedule>, (StatusCode, Json<ErrorResponse>)> {
     // share_idからユーザーIDを取得
     let user_row: Option<(i64, i32, i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, sharing_enabled, travel_sharing_enabled, plan, trial_started_at FROM users WHERE share_id = ?"
+        "SELECT id, sharing_enabled, travel_sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE share_id = ?"
     )
     .bind(&share_id)
     .fetch_optional(&pool)
@@ -6177,7 +6183,7 @@ async fn get_shared_traffic(
 ) -> Result<Json<PublicTraffic>, (StatusCode, Json<ErrorResponse>)> {
     // share_idからユーザーIDを取得
     let user_row: Option<(i64, i32, i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, sharing_enabled, travel_sharing_enabled, plan, trial_started_at FROM users WHERE share_id = ?"
+        "SELECT id, sharing_enabled, travel_sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE share_id = ?"
     )
     .bind(&share_id)
     .fetch_optional(&pool)
@@ -6266,7 +6272,7 @@ async fn get_shared_stay(
 ) -> Result<Json<PublicStay>, (StatusCode, Json<ErrorResponse>)> {
     // share_idからユーザーIDを取得
     let user_row: Option<(i64, i32, i32, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, sharing_enabled, travel_sharing_enabled, plan, trial_started_at FROM users WHERE share_id = ?"
+        "SELECT id, sharing_enabled, travel_sharing_enabled, billing_plan, trial_started_at FROM users_with_billing_plan WHERE share_id = ?"
     )
     .bind(&share_id)
     .fetch_optional(&pool)
@@ -8683,6 +8689,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/billing/create-checkout-session", post(create_checkout_session))
         .route("/billing/create-portal-session", post(create_portal_session))
         .route("/billing/webhook", post(stripe_webhook))
+        .route("/billing/apple/prepare", post(apple_billing::prepare))
+        .route("/billing/apple/sync", post(apple_billing::sync_purchase))
+        .route("/billing/apple/notifications", post(apple_billing::notification))
         .route("/auth/profile", get(get_profile).put(update_profile))
         .route("/auth/profile-avatar", put(update_profile_avatar))
         .route("/auth/account", delete(delete_account))
@@ -8737,6 +8746,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], port)));
     println!("Server running at http://{}:{}", bind_host, port);
+
+    tokio::spawn(apple_billing::reconcile(pool.clone()));
 
     // バックグラウンドでキャンセル期限通知を定期的にチェック
     let pool_clone = pool.clone();
@@ -9801,6 +9812,8 @@ async fn init_db(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_subscriptions_user_id ON subscriptions(user_id)")
         .execute(pool)
         .await?;
+
+    apple_billing::init(pool).await?;
 
     // updated_atをDBトリガーで自動更新する
     // アプリケーション側でupdated_atのセットを忘れた場合でも、UPDATEが実行されれば

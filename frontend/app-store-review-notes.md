@@ -71,3 +71,14 @@ GenBGT is a personal schedule and travel-expense organizer. It does not provide 
 12. iPadのホーム画面へ戻り、画面収録を停止する。
 
 目安は2〜4分。パスワード入力部分は録画に映さないか、提出前に確実にマスクする。
+
+## Appleのアプリ内課金を含むビルドの準備
+
+ビルド8の説明は当時の記録です。次回の審査メモでは購入機能がない旨の説明を差し替え、App Store Connectの販売地域・機能・新規登録の設定に合わせて録画とメモを更新します。 iOSのアカウントメニューからプレミアム会員が共有を有効にしてWebの公開URLを作成できることと、出発地・到着地をマスクできることも記載します。
+
+1. App Store ConnectでGenBGTプレミアムの自動更新サブスクリプションを作成します。日本で月額440円の価格ポイントを確認し、商品ID、ローカライズ、審査用スクリーンショットを登録します。Appleの標準EULAを使用する場合は、ストアの説明欄にも標準EULAへのリンクを掲載します。
+2. サーバー起動時に `APPLE_IAP_PRODUCT_ID`、`APPLE_IAP_ISSUER_ID`、`APPLE_IAP_KEY_ID`、`APPLE_IAP_PRIVATE_KEY_FILE` を指定します。鍵ファイルはサーバー実行ユーザーだけが読み取れる場所に置きます。Bundle IDの既定値は `com.genbgt.app` です。変更する場合は `APPLE_IAP_BUNDLE_ID` を指定します。
+3. App Store Server Notifications V2の本番・Sandbox URLを、それぞれ対象環境の `/billing/apple/notifications` に設定します。テスト用および審査用のGenBGTアカウントの内部IDを、接続先サーバーの `APPLE_SANDBOX_USER_IDS` にカンマ区切りで設定し、サーバーを再起動します。審査用アカウントは無料プランを用意し、認証情報はApp Reviewの専用欄に入力します。
+4. StoreKitを組み込んだ新しいiOSビルドをTestFlightに配信し、実機で確認します。TestFlightのアプリ内課金はSandboxで処理されます。XcodeのローカルStoreKit取引はApp Store Server APIで照会できないため、サーバーへの購入反映の確認にはSandboxを使用します。
+5. 「アカウント」から月額表示、購入、購入の復元、Appleの購読管理を確認します。同じGenBGTアカウントでWebにログインしてプレミアムが有効であること、別のアカウントでは同じ購入を復元できないこと、Stripe会員はiOSで再購入せず使えることを確認します。Sandboxで更新、解約後の有効期限、返金、支払い失敗、退会前の購読管理案内も確認します。
+6. 初回商品と購読グループをアプリビルドと同じ審査提出に含めます。審査メモには「アカウント」から購入・復元に進む手順、Web契約でも同じGenBGTアカウントで権限が有効になること、課金通知の利用を記載します。
