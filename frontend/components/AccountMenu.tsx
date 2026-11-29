@@ -8,7 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
-import { ApplePurchaseNeedsSupport, appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase } from '../utils/appleBilling';
+import { ApplePurchaseNeedsSupport, appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase, type ApplePrice } from '../utils/appleBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -43,7 +43,8 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const [subscriptionInProgress, setSubscriptionInProgress] = useState(false);
   const [hasAppleSubscription, setHasAppleSubscription] = useState(false);
   const [appleProductId, setAppleProductId] = useState<string | null>(null);
-  const [applePrice, setApplePrice] = useState<string | null>(null);
+  const [applePrice, setApplePrice] = useState<ApplePrice | null | undefined>(undefined);
+  const [applePriceRevision, setApplePriceRevision] = useState(0);
   const [appleBusy, setAppleBusy] = useState(false);
   const applePurchaseInFlight = useRef(false);
   const [hasStripeSubscription, setHasStripeSubscription] = useState(false);
@@ -105,15 +106,30 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   };
 
   useEffect(() => {
-    if (!visible || !appleBilling || !appleProductId) return;
+    const billing = appleBilling;
+    if (!visible || !billing || !appleProductId) return;
     let active = true;
-    appleBilling.displayPrice(appleProductId).then(price => {
-      if (active) setApplePrice(price);
-    }).catch(() => {
-      if (active) setApplePrice(null);
+    let request = 0;
+    const refreshPrice = () => {
+      const current = ++request;
+      setApplePrice(undefined);
+      billing.displayPrice(appleProductId).then(price => {
+        if (active && current === request) setApplePrice(price);
+      }).catch(() => {
+        if (active && current === request) setApplePrice(null);
+      });
+    };
+    const storefront = billing.addListener('storefrontUpdated', refreshPrice);
+    const appState = AppState.addEventListener('change', state => {
+      if (state === 'active') refreshPrice();
     });
-    return () => { active = false; };
-  }, [visible, appleProductId]);
+    refreshPrice();
+    return () => {
+      active = false;
+      storefront.remove();
+      appState.remove();
+    };
+  }, [visible, appleProductId, applePriceRevision]);
 
   const runApplePurchase = async (restore: boolean) => {
     if (!appleBilling || !appleProductId || applePurchaseInFlight.current) return;
@@ -163,6 +179,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     } finally {
       applePurchaseInFlight.current = false;
       setAppleBusy(false);
+      setApplePriceRevision(revision => revision + 1);
     }
   };
 
@@ -381,12 +398,12 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     </TouchableOpacity>
   );
 
-  const renderPremiumOffer = (price: string, onRegister: () => void, busy: boolean) => (
+  const renderPremiumOffer = (price: string | null, onRegister: () => void, busy: boolean) => (
     <>
       <Text style={styles.trialDescription}>1か月ごとに自動更新されます。</Text>
       {premiumGuideLink}
       <TouchableOpacity style={styles.upgradeButton} onPress={onRegister} disabled={busy}>
-        {busy ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.upgradeButtonText}>月額 {price} で登録する</Text>}
+        {busy ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.upgradeButtonText}>{price ? `月額 ${price} で登録する` : 'Appleで月額料金を確認する'}</Text>}
       </TouchableOpacity>
     </>
   );
@@ -495,7 +512,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                 <Text style={styles.trialTitle}>{plan === 'premium' ? 'プレミアムプランをご利用中です' : 'GenBGT プレミアム'}</Text>
                 {plan !== 'premium' && !subscriptionInProgress && applePrice && (
                   <>
-                    {renderPremiumOffer(applePrice, () => runApplePurchase(false), appleBusy)}
+                    {renderPremiumOffer(applePrice.currencyCode === 'JPY' ? applePrice.displayPrice : null, () => runApplePurchase(false), appleBusy)}
                     <View style={styles.appleLegalLinks}>
                       <TouchableOpacity onPress={() => {
                         Linking.openURL('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/')
@@ -509,7 +526,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                     </View>
                   </>
                 )}
-                {plan !== 'premium' && !subscriptionInProgress && !applePrice && (
+                {plan !== 'premium' && !subscriptionInProgress && applePrice === null && (
                   <Text style={styles.trialDescription}>現在、商品の価格を取得できません。時間をおいてお試しください。</Text>
                 )}
                 <TouchableOpacity style={styles.manageBillingButton} onPress={() => runApplePurchase(true)} disabled={appleBusy}>
