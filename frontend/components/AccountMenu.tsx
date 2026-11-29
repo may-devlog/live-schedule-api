@@ -8,7 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
-import { appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, prepareApplePurchase, syncApplePurchase } from '../utils/appleBilling';
+import { appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, syncApplePurchase } from '../utils/appleBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -142,6 +142,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
           await cancelApplePurchase(appAccountToken);
           if (purchase.state === 'not_started') showAlert('購入を開始できませんでした。時間をおいてお試しください。');
         } else if (purchase.state === 'pending') {
+          await markApplePurchasePending(appAccountToken);
           showAlert('購入の承認待ちです', '承認後にプレミアムが有効になります。');
         } else if (purchase.state === 'purchased') {
           await syncApplePurchase(purchase);

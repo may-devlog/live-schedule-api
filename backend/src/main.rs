@@ -8709,6 +8709,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/billing/webhook", post(stripe_webhook))
         .route("/billing/apple/prepare", post(apple_billing::prepare))
         .route("/billing/apple/cancel", post(apple_billing::cancel))
+        .route("/billing/apple/pending", post(apple_billing::pending))
         .route("/billing/apple/sync", post(apple_billing::sync_purchase))
         .route("/billing/apple/notifications", post(apple_billing::notification))
         .route("/auth/profile", get(get_profile).put(update_profile))

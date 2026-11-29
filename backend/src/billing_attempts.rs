@@ -36,11 +36,24 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
             provider TEXT NOT NULL CHECK (provider IN ('stripe', 'apple')),
             attempt_id TEXT NOT NULL UNIQUE,
             expires_at INTEGER,
-            stripe_session_id TEXT UNIQUE
+            stripe_session_id TEXT UNIQUE,
+            apple_state TEXT
         )",
     )
     .execute(pool)
     .await?;
+    let has_apple_state: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('billing_attempts') WHERE name = 'apple_state')",
+    ).fetch_one(pool).await?;
+    if !has_apple_state {
+        // Existing Apple reservations may already have reached StoreKit.
+        sqlx::query("ALTER TABLE billing_attempts ADD COLUMN apple_state TEXT")
+            .execute(pool)
+            .await?;
+        sqlx::query("UPDATE billing_attempts SET apple_state = 'resumed' WHERE provider = 'apple'")
+            .execute(pool)
+            .await?;
+    }
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS apple_purchase_tokens (
             token TEXT PRIMARY KEY,
@@ -60,21 +73,27 @@ pub(super) async fn acquire(
     provider: &str,
     attempt: &str,
     expires_at: Option<i64>,
-) -> Result<(), ApiError> {
+) -> Result<String, ApiError> {
     clear_expired_checkout(pool, user_id).await?;
     let mut tx = pool.begin().await.map_err(database_error)?;
-    let result = sqlx::query(
+    let acquired: Option<String> = sqlx::query_scalar(
         "INSERT INTO billing_attempts (user_id, provider, attempt_id, expires_at)
          SELECT id, ?, ?, ? FROM users_with_billing_plan WHERE id = ? AND NOT subscription_in_progress
          ON CONFLICT(user_id) DO UPDATE SET provider = excluded.provider,
-             attempt_id = excluded.attempt_id, expires_at = excluded.expires_at
-         WHERE billing_attempts.provider = 'stripe' AND billing_attempts.stripe_session_id IS NULL
-             AND billing_attempts.expires_at <= unixepoch('now')",
+             attempt_id = CASE WHEN billing_attempts.provider = 'apple'
+                 THEN billing_attempts.attempt_id ELSE excluded.attempt_id END,
+             expires_at = excluded.expires_at,
+             apple_state = CASE WHEN billing_attempts.provider = 'apple' THEN 'resumed' END
+         WHERE (billing_attempts.provider = 'stripe' AND billing_attempts.stripe_session_id IS NULL
+                 AND billing_attempts.expires_at <= unixepoch('now'))
+             OR (billing_attempts.provider = 'apple' AND excluded.provider = 'apple'
+                 AND billing_attempts.apple_state IS NOT 'pending')
+         RETURNING attempt_id",
     )
     .bind(provider).bind(attempt).bind(expires_at).bind(user_id)
-    .execute(&mut *tx).await.map_err(database_error)?;
-    if result.rows_affected() == 1 {
-        if provider == "apple" {
+    .fetch_optional(&mut *tx).await.map_err(database_error)?;
+    if let Some(acquired) = acquired {
+        if provider == "apple" && acquired == attempt {
             sqlx::query("INSERT INTO apple_purchase_tokens (token, user_id) VALUES (?, ?)")
                 .bind(attempt)
                 .bind(user_id)
@@ -83,19 +102,23 @@ pub(super) async fn acquire(
                 .map_err(database_error)?;
         }
         tx.commit().await.map_err(database_error)?;
-        return Ok(());
+        return Ok(acquired);
     }
     tx.rollback().await.map_err(database_error)?;
-    let subscribed: Option<bool> = sqlx::query_scalar(
-        "SELECT subscription_in_progress FROM users_with_billing_plan WHERE id = ?",
+    let state: Option<(bool, Option<String>)> = sqlx::query_as(
+        "SELECT subscription_in_progress, (SELECT apple_state FROM billing_attempts WHERE user_id = u.id)
+         FROM users_with_billing_plan u WHERE id = ?",
     )
     .bind(user_id)
     .fetch_optional(pool)
     .await
     .map_err(database_error)?;
-    Err(match subscribed {
-        Some(true) => error(StatusCode::CONFLICT, "already_premium"),
-        Some(false) => error(StatusCode::CONFLICT, "purchase_in_progress"),
+    Err(match state {
+        Some((true, _)) => error(StatusCode::CONFLICT, "already_premium"),
+        Some((false, Some(state))) if provider == "apple" && state == "pending" => {
+            error(StatusCode::CONFLICT, "apple_purchase_pending")
+        }
+        Some(_) => error(StatusCode::CONFLICT, "purchase_in_progress"),
         None => error(StatusCode::NOT_FOUND, "user_not_found"),
     })
 }
@@ -139,6 +162,36 @@ pub(super) async fn release_attempt(
     .bind(user_id)
     .bind(provider)
     .bind(attempt)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn mark_apple_pending(
+    pool: &Db,
+    user_id: i64,
+    token: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE billing_attempts SET apple_state = 'pending'
+         WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?",
+    )
+    .bind(user_id)
+    .bind(token)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn cancel_apple(pool: &Db, user_id: i64, token: &str) -> Result<(), sqlx::Error> {
+    // A replay can be cancelled even though the earlier StoreKit operation is
+    // still unresolved. Only an isolated, first launch may release on cancel.
+    sqlx::query(
+        "DELETE FROM billing_attempts WHERE user_id = ? AND provider = 'apple'
+             AND attempt_id = ? AND apple_state IS NULL",
+    )
+    .bind(user_id)
+    .bind(token)
     .execute(pool)
     .await?;
     Ok(())
@@ -232,6 +285,44 @@ mod tests {
             .await
             .unwrap();
         acquire(&pool, 1, loser, loser_attempt, loser_expiry)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_apple_prepare_reuses_token_without_unlocking_stripe() {
+        let (_file, pool) = pool().await;
+        let first = acquire(&pool, 1, "apple", "lost-response", None)
+            .await
+            .unwrap();
+        let resumed = acquire(&pool, 1, "apple", "new-request", None)
+            .await
+            .unwrap();
+        assert_eq!(first, resumed);
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM apple_purchase_tokens WHERE user_id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 1);
+
+        cancel_apple(&pool, 1, &first).await.unwrap();
+        let (_, Json(err)) = acquire(&pool, 1, "stripe", "during-recovery", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error, "purchase_in_progress");
+        mark_apple_pending(&pool, 1, &first).await.unwrap();
+        let (_, Json(err)) = acquire(&pool, 1, "apple", "pending-retry", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error, "apple_purchase_pending");
+
+        release_attempt(&pool, 1, "apple", &first).await.unwrap();
+        let fresh = acquire(&pool, 1, "apple", "first-launch", None)
+            .await
+            .unwrap();
+        cancel_apple(&pool, 1, &fresh).await.unwrap();
+        acquire(&pool, 1, "stripe", "after-cancel", None)
             .await
             .unwrap();
     }

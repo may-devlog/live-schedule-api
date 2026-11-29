@@ -33,6 +33,8 @@ async function billingRequest(path: string, body?: object) {
     switch (data.error) {
       case 'already_premium':
         throw new Error('契約中または支払い確認中の購読があります。');
+      case 'apple_purchase_pending':
+        throw new Error('購入の承認待ちです。承認後にプレミアムが有効になります。');
       case 'purchase_in_progress':
         throw new Error('別の購入手続きが進行中です。承認待ちの購入を確認するか、時間をおいてお試しください。');
       case 'apple_purchase_account_mismatch':
@@ -50,6 +52,10 @@ export async function prepareApplePurchase(): Promise<{ productId: string; appAc
 
 export async function cancelApplePurchase(appAccountToken: string) {
   await billingRequest('/billing/apple/cancel', { appAccountToken });
+}
+
+export async function markApplePurchasePending(appAccountToken: string) {
+  await billingRequest('/billing/apple/pending', { appAccountToken });
 }
 
 export async function syncApplePurchase(purchase: ApplePurchase) {

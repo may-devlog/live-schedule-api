@@ -243,7 +243,7 @@ pub(super) async fn prepare(
     let config = AppleConfig::get()?;
     let user_id = user.user_id as i64;
     let token = billing_attempts::attempt_id();
-    billing_attempts::acquire(&pool, user_id, "apple", &token, None).await?;
+    let token = billing_attempts::acquire(&pool, user_id, "apple", &token, None).await?;
     Ok(Json(
         json!({"productId": config.product_id, "appAccountToken": token}),
     ))
@@ -251,23 +251,29 @@ pub(super) async fn prepare(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct CancelPurchase {
+pub(super) struct PurchaseAttempt {
     app_account_token: String,
 }
 
 pub(super) async fn cancel(
     user: AuthenticatedUser,
     Extension(pool): Extension<Db>,
-    Json(payload): Json<CancelPurchase>,
+    Json(payload): Json<PurchaseAttempt>,
 ) -> Result<StatusCode, ApiError> {
-    billing_attempts::release_attempt(
-        &pool,
-        user.user_id as i64,
-        "apple",
-        &payload.app_account_token,
-    )
-    .await
-    .map_err(database_error)?;
+    billing_attempts::cancel_apple(&pool, user.user_id as i64, &payload.app_account_token)
+        .await
+        .map_err(database_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn pending(
+    user: AuthenticatedUser,
+    Extension(pool): Extension<Db>,
+    Json(payload): Json<PurchaseAttempt>,
+) -> Result<StatusCode, ApiError> {
+    billing_attempts::mark_apple_pending(&pool, user.user_id as i64, &payload.app_account_token)
+        .await
+        .map_err(database_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
