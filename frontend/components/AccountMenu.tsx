@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Image, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, AppState, Image, Linking, Modal, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { openBrowserAsync } from 'expo-web-browser';
@@ -8,6 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
+import { ApplePurchaseNeedsSupport, appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase } from '../utils/appleBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -39,6 +40,12 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const [trialUsed, setTrialUsed] = useState(false);
   const [trialStartedAt, setTrialStartedAt] = useState<string | null>(null);
   const [trialStarting, setTrialStarting] = useState(false);
+  const [subscriptionInProgress, setSubscriptionInProgress] = useState(false);
+  const [hasAppleSubscription, setHasAppleSubscription] = useState(false);
+  const [appleProductId, setAppleProductId] = useState<string | null>(null);
+  const [applePrice, setApplePrice] = useState<string | null>(null);
+  const [appleBusy, setAppleBusy] = useState(false);
+  const applePurchaseInFlight = useRef(false);
   const [hasStripeSubscription, setHasStripeSubscription] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
@@ -62,6 +69,9 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     setIsPaidEffective(Boolean(data.is_paid_effective));
     setTrialUsed(Boolean(data.trial_used));
     setTrialStartedAt(data.trial_started_at ?? null);
+    setSubscriptionInProgress(Boolean(data.subscription_in_progress));
+    setHasAppleSubscription(Boolean(data.has_apple_subscription));
+    setAppleProductId(data.apple_product_id ?? null);
     setHasStripeSubscription(Boolean(data.has_stripe_subscription));
   }, []);
 
@@ -77,6 +87,10 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     if (visible) {
       fetchSharing().catch(() => undefined);
       fetchPlanStatus().catch(() => undefined);
+      const appState = AppState.addEventListener('change', state => {
+        if (state === 'active') fetchPlanStatus().catch(() => undefined);
+      });
+      return () => appState.remove();
     }
   }, [visible, fetchSharing, fetchPlanStatus]);
 
@@ -88,6 +102,72 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     } else {
       Alert.alert(title, message);
     }
+  };
+
+  useEffect(() => {
+    if (!visible || !appleBilling || !appleProductId) return;
+    let active = true;
+    appleBilling.displayPrice(appleProductId).then(price => {
+      if (active) setApplePrice(price);
+    }).catch(() => {
+      if (active) setApplePrice(null);
+    });
+    return () => { active = false; };
+  }, [visible, appleProductId]);
+
+  const runApplePurchase = async (restore: boolean) => {
+    if (!appleBilling || !appleProductId || applePurchaseInFlight.current) return;
+    applePurchaseInFlight.current = true;
+    setAppleBusy(true);
+    try {
+      if (restore) {
+        const purchases = (await appleBilling.purchases(true)).filter(purchase => purchase.productId === appleProductId);
+        if (purchases.length === 0) {
+          showAlert('復元できる購入がありません');
+          return;
+        }
+        const uniquePurchases = new Map(purchases.map(item => [item.id, item]));
+        const results = await Promise.allSettled(Array.from(uniquePurchases.values(), syncApplePurchase));
+        if (results.some(result => result.status === 'fulfilled')) {
+          await fetchPlanStatus();
+          showAlert('Appleの購入情報を確認しました');
+        } else {
+          const first = results[0];
+          throw first.status === 'rejected' ? first.reason : new Error('購入情報を復元できませんでした。');
+        }
+      } else {
+        const { productId, appAccountToken, launchId } = await prepareApplePurchase();
+        await startApplePurchase(appAccountToken, launchId);
+        const purchase = await appleBilling.purchase(productId, appAccountToken);
+        if (purchase.state === 'cancelled' || purchase.state === 'not_started') {
+          await cancelApplePurchase(appAccountToken);
+          if (purchase.state === 'not_started') showAlert('購入を開始できませんでした。時間をおいてお試しください。');
+        } else if (purchase.state === 'pending') {
+          await markApplePurchasePending(appAccountToken);
+          showAlert('購入の承認待ちです', '承認後にプレミアムが有効になります。');
+        } else if (purchase.state === 'purchased') {
+          await syncApplePurchase(purchase);
+          await fetchPlanStatus();
+          showAlert('プレミアムプランに登録しました');
+        }
+      }
+    } catch (error) {
+      if (error instanceof ApplePurchaseNeedsSupport) {
+        Alert.alert('Appleの購入状況を確認してください', error.message, [
+          { text: '閉じる', style: 'cancel' },
+          { text: 'お問い合わせ', onPress: () => { onClose(); router.push('/contact'); } },
+        ]);
+      } else {
+        showAlert('Appleの購入手続き', error instanceof Error ? error.message : '購入手続きを完了できませんでした。');
+      }
+    } finally {
+      applePurchaseInFlight.current = false;
+      setAppleBusy(false);
+    }
+  };
+
+  const openAppleSubscriptions = () => {
+    Linking.openURL(appleSubscriptionManagementUrl).catch(() => showAlert('Appleの購読管理を開けませんでした'));
   };
 
   const startTrial = async () => {
@@ -134,7 +214,12 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       setCheckoutLoading(true);
       const response = await authenticatedFetch(getApiUrl('/billing/create-checkout-session'), { method: 'POST' });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error === 'already_premium' ? '既にプレミアムプランをご利用中です' : '決済ページの作成に失敗しました');
+      if (!response.ok) {
+        if (data.error === 'already_premium') throw new Error('契約中または支払い確認中の購読があります');
+        if (data.error === 'apple_purchase_support_review') throw new Error('Appleの購入状況を確認中です。受付済みのお問い合わせをご確認ください。');
+        if (data.error === 'purchase_in_progress') throw new Error('別の購入手続きが進行中です。Stripeの購入画面が開いていれば、そちらから続けてください。');
+        throw new Error('決済ページの作成に失敗しました');
+      }
       await openBillingUrl(data.url);
     } catch (error: any) {
       showAlert('エラー', error.message);
@@ -285,6 +370,27 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     } else Alert.alert('ログアウト', 'ログアウトしますか？', [{ text: 'キャンセル' }, { text: 'ログアウト', style: 'destructive', onPress: perform }]);
   };
 
+  const openPremiumGuide = () => {
+    onClose();
+    router.push({ pathname: '/guide', params: { section: 'premium' } });
+  };
+
+  const premiumGuideLink = (
+    <TouchableOpacity style={styles.premiumDetailsLink} onPress={openPremiumGuide}>
+      <Text style={styles.manageBillingButtonText}>プレミアムの機能を見る</Text>
+    </TouchableOpacity>
+  );
+
+  const renderPremiumOffer = (price: string, onRegister: () => void, busy: boolean) => (
+    <>
+      <Text style={styles.trialDescription}>1か月ごとに自動更新されます。</Text>
+      {premiumGuideLink}
+      <TouchableOpacity style={styles.upgradeButton} onPress={onRegister} disabled={busy}>
+        {busy ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.upgradeButtonText}>月額 {price} で登録する</Text>}
+      </TouchableOpacity>
+    </>
+  );
+
   const menuItem = (icon: keyof typeof Ionicons.glyphMap, label: string, onPress: () => void) => (
     <TouchableOpacity style={styles.menuItem} onPress={onPress}>
       <View style={styles.iconBox}><Ionicons name={icon} size={19} color={colors.accentDark} /></View>
@@ -315,7 +421,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
               {menuItem('at-outline', 'ユーザーID変更', () => setDialog('shareId'))}
               {menuItem('notifications-outline', '通知設定', () => { onClose(); router.push('/settings/notifications'); })}
               {menuItem('color-palette-outline', '外観', () => { onClose(); router.push('/settings/appearance'); })}
-              {Platform.OS === 'web' && isPaidEffective && (
+              {(Platform.OS === 'web' || Platform.OS === 'ios') && isPaidEffective && (
                 <>
                   <View style={[styles.menuItem, styles.shareMenuItem]}>
                     <View style={styles.iconBox}><Ionicons name="share-social-outline" size={19} color={colors.accentDark} /></View>
@@ -367,7 +473,8 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
             ) : (
               <View style={styles.trialCard}>
                 <Text style={styles.trialTitle}>1ヶ月無料トライアル</Text>
-                <Text style={styles.trialDescription}>共有化やアーカイブのグループ化など、プレミアム機能を1ヶ月間お試しいただけます。</Text>
+                <Text style={styles.trialDescription}>プレミアム機能を1ヶ月間お試しいただけます。</Text>
+                {premiumGuideLink}
                 <TouchableOpacity style={styles.trialButton} onPress={confirmStartTrial} disabled={trialStarting}>
                   {trialStarting ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.trialButtonText}>無料トライアルを始める</Text>}
                 </TouchableOpacity>
@@ -377,11 +484,44 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
               <TouchableOpacity style={styles.manageBillingButton} onPress={openBillingPortal} disabled={portalLoading}>
                 {portalLoading ? <ActivityIndicator color={colors.accentDark} /> : <Text style={styles.manageBillingButtonText}>お支払い方法の確認・解約</Text>}
               </TouchableOpacity>
-            ) : plan === 'premium' || isPaidEffective || !trialUsed ? null : (
-              <TouchableOpacity style={styles.upgradeButton} onPress={startCheckout} disabled={checkoutLoading}>
-                {checkoutLoading ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.upgradeButtonText}>プレミアムプランに登録する（月額400円）</Text>}
-              </TouchableOpacity>
+            ) : plan === 'premium' || subscriptionInProgress || isPaidEffective || !trialUsed ? null : (
+              <View style={styles.trialCard}>
+                <Text style={styles.trialTitle}>GenBGT プレミアム</Text>
+                {renderPremiumOffer('¥400', startCheckout, checkoutLoading)}
+              </View>
             ))}
+            {appleBilling && appleProductId && (
+              <View style={styles.trialCard}>
+                <Text style={styles.trialTitle}>{plan === 'premium' ? 'プレミアムプランをご利用中です' : 'GenBGT プレミアム'}</Text>
+                {plan !== 'premium' && !subscriptionInProgress && applePrice && (
+                  <>
+                    {renderPremiumOffer(applePrice, () => runApplePurchase(false), appleBusy)}
+                    <View style={styles.appleLegalLinks}>
+                      <TouchableOpacity onPress={() => {
+                        Linking.openURL('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/')
+                          .catch(() => showAlert('利用規約を開けませんでした'));
+                      }}>
+                        <Text style={styles.manageBillingButtonText}>Appleの標準利用規約（EULA）</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity onPress={() => { onClose(); router.push('/privacy'); }}>
+                        <Text style={styles.manageBillingButtonText}>プライバシーポリシー</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </>
+                )}
+                {plan !== 'premium' && !subscriptionInProgress && !applePrice && (
+                  <Text style={styles.trialDescription}>現在、商品の価格を取得できません。時間をおいてお試しください。</Text>
+                )}
+                <TouchableOpacity style={styles.manageBillingButton} onPress={() => runApplePurchase(true)} disabled={appleBusy}>
+                  {appleBusy ? <ActivityIndicator color={colors.accentDark} /> : <Text style={styles.manageBillingButtonText}>購入を復元</Text>}
+                </TouchableOpacity>
+              </View>
+            )}
+            {hasAppleSubscription && (
+              <TouchableOpacity style={styles.manageBillingButton} onPress={openAppleSubscriptions}>
+                <Text style={styles.manageBillingButtonText}>Appleの購読を管理する</Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity style={styles.logoutButton} onPress={confirmLogout}><Ionicons name="log-out-outline" size={19} color="#DC2626" /><Text style={styles.logoutText}>ログアウト</Text></TouchableOpacity>
             <TouchableOpacity style={styles.deleteAccountLink} onPress={() => { onClose(); router.push('/settings/delete-account'); }}><Text style={styles.deleteAccountLinkText}>退会をご希望の方はこちら</Text></TouchableOpacity>
           </ScrollView>
@@ -416,6 +556,8 @@ const getStyles = (colors: ThemeColors, scheme: SchemeKey) => StyleSheet.create(
   trialCard: { marginTop: 18, borderRadius: 14, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.accentSoft, padding: 16 }, trialTitle: { color: colors.accentDark, fontSize: 15, fontWeight: '800' }, trialDescription: { color: colors.muted, fontSize: 12, marginTop: 6, lineHeight: 18 },
   trialButton: { marginTop: 14, minHeight: 44, borderRadius: 10, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center' }, trialButtonText: { color: colors.accentContrastText, fontWeight: '800', fontSize: 13 },
   upgradeButton: { marginTop: 12, minHeight: 48, borderRadius: 10, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 }, upgradeButtonText: { color: colors.accentContrastText, fontWeight: '800', fontSize: 13, textAlign: 'center' },
+  premiumDetailsLink: { alignSelf: 'flex-start', paddingVertical: 8 },
+  appleLegalLinks: { marginTop: 12, gap: 8 },
   manageBillingButton: { marginTop: 12, minHeight: 44, borderRadius: 10, borderWidth: 1, borderColor: colors.accent, alignItems: 'center', justifyContent: 'center' }, manageBillingButtonText: { color: colors.accentDark, fontWeight: '700', fontSize: 13 },
   dialogOverlay: { flex: 1, backgroundColor: 'rgba(32,27,44,0.48)', alignItems: 'center', justifyContent: 'center', padding: 20 }, dialog: { width: '100%', maxWidth: 480, backgroundColor: colors.surface, borderRadius: 16, padding: 24 }, dialogHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }, dialogTitle: { color: colors.ink, fontSize: 20, fontWeight: '800' }, dialogHelp: { color: colors.muted, fontSize: 13, marginTop: 18, marginBottom: 8 }, input: { minHeight: 48, borderWidth: 1, borderColor: colors.border, borderRadius: 10, paddingHorizontal: 14, color: colors.ink }, saveButton: { marginTop: 18, minHeight: 48, borderRadius: 10, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center' }, saveText: { color: colors.accentContrastText, fontWeight: '800' },
 });

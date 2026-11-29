@@ -1,8 +1,23 @@
 import React from 'react';
 import { Platform } from 'react-native';
+import { useLocalSearchParams } from 'expo-router';
 import { StaticInfoPage } from '@/components/StaticInfoPage';
 
 export default function GuideScreen() {
+  const { section } = useLocalSearchParams<{ section?: string }>();
+  if (section === 'premium') {
+    return <StaticInfoPage
+      title="GenBGT プレミアム"
+      lead="プレミアムプランで使える機能をご案内します。"
+      sections={[
+        { heading: 'アーカイブの期間無制限', body: '登録した過去のライブを年数制限なく閲覧できます。' },
+        { heading: 'アーカイブのグループ化', body: 'グループやエリア、お目当てなどで分類して振り返れます。' },
+        { heading: '予定の共有', body: '共有ページのURLを発行できます。交通・宿泊の共有を切り替えたり、出発地・到着地をマスクしたりできます。' },
+        { heading: 'スケジュール新規作成時の自動入力（Web版）', body: 'スケジュールの新規作成時に、イベント情報から入力候補を作成してフォームに反映できます。iOSで購入した場合も、同じアカウントでWeb版にログインすると利用できます。' },
+      ]}
+    />;
+  }
+
   return <StaticInfoPage title="GenBGTの使い方" lead="ライブの予定はもちろん、当日の移動や宿泊、費用まで、まとめてひとつの場所で管理できます。" sections={[
     {
       heading: '1. ライブの予定を登録する',

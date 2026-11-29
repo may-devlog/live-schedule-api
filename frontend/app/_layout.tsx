@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { DarkTheme, DefaultTheme, ThemeProvider } from '@react-navigation/native';
 import { Stack, usePathname, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
@@ -10,8 +10,10 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import * as Notifications from 'expo-notifications';
 import 'react-native-reanimated';
 
-import { AuthProvider } from '@/contexts/AuthContext';
+import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { ThemeProvider as AppThemeProvider, useTheme } from '@/contexts/ThemeContext';
+import { appleBilling, syncApplePurchase, type ApplePurchase } from '@/utils/appleBilling';
+import { authenticatedFetch, getApiUrl } from '@/utils/api';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
@@ -25,6 +27,36 @@ function RootLayoutNav() {
   const { scheme } = useTheme();
   const pathname = usePathname();
   const router = useRouter();
+  const { token } = useAuth();
+
+  useEffect(() => {
+    const billing = appleBilling;
+    if (!billing || !token) return;
+    let active = true;
+    const sync = async (purchase: ApplePurchase) => {
+      const response = await authenticatedFetch(getApiUrl('/auth/plan-status'));
+      if (!response.ok || !active) return;
+      const { apple_product_id } = await response.json();
+      if (active && purchase.productId === apple_product_id) {
+        await syncApplePurchase(purchase);
+      }
+    };
+    const retryUnfinished = () => {
+      billing.purchases(false).then(purchases => Promise.allSettled(purchases.map(sync))).catch(() => {});
+    };
+    const updates = billing.addListener('transactionUpdated', purchase => {
+      sync(purchase).catch(() => {});
+    });
+    const appState = AppState.addEventListener('change', state => {
+      if (state === 'active') retryUnfinished();
+    });
+    retryUnfinished();
+    return () => {
+      active = false;
+      updates.remove();
+      appState.remove();
+    };
+  }, [token]);
 
   useEffect(() => {
     if (Platform.OS === 'web') return;

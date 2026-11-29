@@ -1,0 +1,120 @@
+import ExpoModulesCore
+import Foundation
+import StoreKit
+
+public class GenBGTAppleBillingModule: Module {
+  private var updates: Task<Void, Never>?
+
+  public func definition() -> ModuleDefinition {
+    Name("GenBGTAppleBilling")
+    Events("transactionUpdated")
+
+    OnStartObserving { [weak self] in
+      self?.updates = Task { [weak self] in
+        for await result in Transaction.updates {
+          guard case .verified(let transaction) = result else { continue }
+          self?.sendEvent("transactionUpdated", Self.details(transaction))
+        }
+      }
+    }
+
+    OnStopObserving { [weak self] in
+      self?.updates?.cancel()
+      self?.updates = nil
+    }
+
+    AsyncFunction("displayPrice") { (productId: String) async throws -> String? in
+      do {
+        let products = try await Product.products(for: [productId])
+#if DEBUG
+        let ids = products.map(\.id).joined(separator: ", ")
+        NSLog("[AppleBilling] StoreKit products for %@: %@", productId, ids.isEmpty ? "(none)" : ids)
+#endif
+        return products.first?.displayPrice
+      } catch {
+#if DEBUG
+        let storeError = error as NSError
+        NSLog("[AppleBilling] StoreKit product lookup failed for %@: %@ (%ld): %@", productId, storeError.domain, storeError.code, storeError.localizedDescription)
+#endif
+        throw error
+      }
+    }
+
+    AsyncFunction("purchase") { (productId: String, accountToken: String) async throws -> [String: String] in
+      guard let token = UUID(uuidString: accountToken),
+            let product = try? await Product.products(for: [productId]).first,
+            product.type == .autoRenewable else {
+        return ["state": "not_started"]
+      }
+      do {
+        return try await Self.purchase(product, token: token)
+      } catch StoreKitError.userCancelled {
+        return ["state": "cancelled"]
+      }
+    }
+
+    AsyncFunction("purchases") { (restore: Bool) async throws -> [[String: String]] in
+      if restore {
+        try await AppStore.sync()
+      }
+      var purchases: [[String: String]] = []
+      for await result in Transaction.unfinished {
+        if case .verified(let transaction) = result {
+          purchases.append(Self.details(transaction))
+        }
+      }
+      if restore {
+        for await result in Transaction.currentEntitlements {
+          if case .verified(let transaction) = result {
+            purchases.append(Self.details(transaction))
+          }
+        }
+      }
+      return purchases
+    }
+
+    AsyncFunction("finish") { (transactionId: String) async in
+      for await result in Transaction.unfinished {
+        if case .verified(let transaction) = result, String(transaction.id) == transactionId {
+          await transaction.finish()
+          return
+        }
+      }
+    }
+  }
+
+  @MainActor
+  private static func purchase(_ product: Product, token: UUID) async throws -> [String: String] {
+    switch try await product.purchase(options: [.appAccountToken(token)]) {
+    case .success(.verified(let transaction)):
+      return details(transaction).merging(["state": "purchased"]) { current, _ in current }
+    case .success(.unverified):
+      throw BillingError.unverified
+    case .pending:
+      return ["state": "pending"]
+    case .userCancelled:
+      return ["state": "cancelled"]
+    @unknown default:
+      throw BillingError.unverified
+    }
+  }
+
+  private static func details(_ transaction: Transaction) -> [String: String] {
+    let environment: String
+    if #available(iOS 16, *) {
+      environment = transaction.environment.rawValue
+    } else {
+      environment = transaction.environmentStringRepresentation
+    }
+    return [
+      "id": String(transaction.id),
+      "originalTransactionId": String(transaction.originalID),
+      "productId": transaction.productID,
+      "environment": environment
+    ]
+  }
+}
+
+private enum BillingError: Error {
+  case unverified
+}
