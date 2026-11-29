@@ -76,26 +76,29 @@ pub(super) async fn acquire(
 ) -> Result<String, ApiError> {
     clear_expired_checkout(pool, user_id).await?;
     let mut tx = pool.begin().await.map_err(database_error)?;
+    let expires_at = if provider == "apple" {
+        Some(Utc::now().timestamp() + 5 * 60)
+    } else {
+        expires_at
+    };
     let acquired: Option<String> = sqlx::query_scalar(
-        "INSERT INTO billing_attempts (user_id, provider, attempt_id, expires_at)
-         SELECT id, ?, ?, ? FROM users_with_billing_plan WHERE id = ? AND NOT subscription_in_progress
+        "INSERT INTO billing_attempts (user_id, provider, attempt_id, expires_at, apple_state)
+         SELECT id, ?, ?, ?, CASE WHEN ? = 'apple' THEN 'prepared' END
+         FROM users_with_billing_plan WHERE id = ? AND NOT subscription_in_progress
          ON CONFLICT(user_id) DO UPDATE SET provider = excluded.provider,
-             attempt_id = CASE WHEN billing_attempts.provider = 'apple'
-                 THEN billing_attempts.attempt_id ELSE excluded.attempt_id END,
-             expires_at = excluded.expires_at,
-             apple_state = CASE WHEN billing_attempts.provider = 'apple' THEN 'resumed' END
-         WHERE (billing_attempts.provider = 'stripe' AND billing_attempts.stripe_session_id IS NULL
-                 AND billing_attempts.expires_at <= unixepoch('now'))
-             OR (billing_attempts.provider = 'apple' AND excluded.provider = 'apple'
-                 AND billing_attempts.apple_state IS NOT 'pending')
+             attempt_id = excluded.attempt_id, expires_at = excluded.expires_at,
+             apple_state = excluded.apple_state
+         WHERE billing_attempts.expires_at <= unixepoch('now')
+             AND ((billing_attempts.provider = 'stripe' AND billing_attempts.stripe_session_id IS NULL)
+                 OR (billing_attempts.provider = 'apple' AND billing_attempts.apple_state = 'prepared'))
          RETURNING attempt_id",
     )
-    .bind(provider).bind(attempt).bind(expires_at).bind(user_id)
+    .bind(provider).bind(attempt).bind(expires_at).bind(provider).bind(user_id)
     .fetch_optional(&mut *tx).await.map_err(database_error)?;
     if let Some(acquired) = acquired {
-        if provider == "apple" && acquired == attempt {
+        if provider == "apple" {
             sqlx::query("INSERT INTO apple_purchase_tokens (token, user_id) VALUES (?, ?)")
-                .bind(attempt)
+                .bind(&acquired)
                 .bind(user_id)
                 .execute(&mut *tx)
                 .await
@@ -103,6 +106,22 @@ pub(super) async fn acquire(
         }
         tx.commit().await.map_err(database_error)?;
         return Ok(acquired);
+    }
+    if provider == "apple" {
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT a.attempt_id FROM billing_attempts a
+             JOIN users_with_billing_plan u ON u.id = a.user_id
+             WHERE a.user_id = ? AND a.provider = 'apple'
+                 AND a.apple_state IS NOT 'pending' AND NOT u.subscription_in_progress",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(database_error)?;
+        if let Some(existing) = existing {
+            tx.commit().await.map_err(database_error)?;
+            return Ok(existing);
+        }
     }
     tx.rollback().await.map_err(database_error)?;
     let state: Option<(bool, Option<String>)> = sqlx::query_as(
@@ -167,6 +186,32 @@ pub(super) async fn release_attempt(
     Ok(())
 }
 
+pub(super) async fn start_apple(pool: &Db, user_id: i64, token: &str) -> Result<(), ApiError> {
+    // A prepared lease alone never authorizes opening StoreKit. Once the app
+    // has received permission to open it, keep both providers mutually exclusive.
+    let result = sqlx::query(
+        "UPDATE billing_attempts SET expires_at = NULL,
+             apple_state = CASE WHEN apple_state = 'prepared' THEN 'started' ELSE 'resumed' END
+         WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?
+             AND apple_state IS NOT 'pending'
+             AND (apple_state IS NOT 'prepared' OR expires_at > unixepoch('now'))
+             AND EXISTS (SELECT 1 FROM users_with_billing_plan
+                 WHERE id = billing_attempts.user_id AND NOT subscription_in_progress)",
+    )
+    .bind(user_id)
+    .bind(token)
+    .execute(pool)
+    .await
+    .map_err(database_error)?;
+    if result.rows_affected() == 0 {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "apple_purchase_start_unavailable",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn mark_apple_pending(
     pool: &Db,
     user_id: i64,
@@ -174,7 +219,8 @@ pub(super) async fn mark_apple_pending(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE billing_attempts SET apple_state = 'pending'
-         WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?",
+         WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?
+             AND apple_state IN ('started', 'resumed')",
     )
     .bind(user_id)
     .bind(token)
@@ -188,7 +234,7 @@ pub(super) async fn cancel_apple(pool: &Db, user_id: i64, token: &str) -> Result
     // still unresolved. Only an isolated, first launch may release on cancel.
     sqlx::query(
         "DELETE FROM billing_attempts WHERE user_id = ? AND provider = 'apple'
-             AND attempt_id = ? AND apple_state IS NULL",
+             AND attempt_id = ? AND apple_state IN ('prepared', 'started')",
     )
     .bind(user_id)
     .bind(token)
@@ -290,7 +336,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_apple_prepare_reuses_token_without_unlocking_stripe() {
+    async fn interrupted_apple_prepare_reuses_token_and_can_cancel_first_launch() {
         let (_file, pool) = pool().await;
         let first = acquire(&pool, 1, "apple", "lost-response", None)
             .await
@@ -306,25 +352,53 @@ mod tests {
                 .unwrap();
         assert_eq!(count, 1);
 
-        cancel_apple(&pool, 1, &first).await.unwrap();
+        start_apple(&pool, 1, &resumed).await.unwrap();
+        cancel_apple(&pool, 1, &resumed).await.unwrap();
+        acquire(&pool, 1, "stripe", "after-cancel", None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_apple_prepare_cannot_open_storekit_after_stripe_takes_the_slot() {
+        let (_file, pool) = pool().await;
+        let token = acquire(&pool, 1, "apple", "unused", None).await.unwrap();
+        sqlx::query(
+            "UPDATE billing_attempts SET expires_at = unixepoch('now') - 1 WHERE user_id = 1",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(start_apple(&pool, 1, &token).await.is_err());
+        acquire(&pool, 1, "stripe", "replacement", None)
+            .await
+            .unwrap();
+        assert!(start_apple(&pool, 1, &token).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_replayed_launch_cannot_release_an_earlier_pending_purchase() {
+        let (_file, pool) = pool().await;
+        let token = acquire(&pool, 1, "apple", "first-launch", None)
+            .await
+            .unwrap();
+        start_apple(&pool, 1, &token).await.unwrap();
+        let retry = acquire(&pool, 1, "apple", "new-request", None)
+            .await
+            .unwrap();
+        assert_eq!(retry, token);
+        start_apple(&pool, 1, &retry).await.unwrap();
+        cancel_apple(&pool, 1, &retry).await.unwrap();
         let (_, Json(err)) = acquire(&pool, 1, "stripe", "during-recovery", None)
             .await
             .unwrap_err();
         assert_eq!(err.error, "purchase_in_progress");
-        mark_apple_pending(&pool, 1, &first).await.unwrap();
+        mark_apple_pending(&pool, 1, &token).await.unwrap();
+        assert!(start_apple(&pool, 1, &token).await.is_err());
         let (_, Json(err)) = acquire(&pool, 1, "apple", "pending-retry", None)
             .await
             .unwrap_err();
         assert_eq!(err.error, "apple_purchase_pending");
-
-        release_attempt(&pool, 1, "apple", &first).await.unwrap();
-        let fresh = acquire(&pool, 1, "apple", "first-launch", None)
-            .await
-            .unwrap();
-        cancel_apple(&pool, 1, &fresh).await.unwrap();
-        acquire(&pool, 1, "stripe", "after-cancel", None)
-            .await
-            .unwrap();
     }
 
     #[tokio::test]

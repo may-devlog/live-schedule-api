@@ -33,6 +33,8 @@ async function billingRequest(path: string, body?: object) {
     switch (data.error) {
       case 'already_premium':
         throw new Error('契約中または支払い確認中の購読があります。');
+      case 'apple_purchase_start_unavailable':
+        throw new Error('購入手続きを開始できませんでした。登録ボタンからもう一度お試しください。');
       case 'apple_purchase_pending':
         throw new Error('購入の承認待ちです。承認後にプレミアムが有効になります。');
       case 'purchase_in_progress':
@@ -48,6 +50,10 @@ async function billingRequest(path: string, body?: object) {
 
 export async function prepareApplePurchase(): Promise<{ productId: string; appAccountToken: string }> {
   return billingRequest('/billing/apple/prepare');
+}
+
+export async function startApplePurchase(appAccountToken: string) {
+  await billingRequest('/billing/apple/start', { appAccountToken });
 }
 
 export async function cancelApplePurchase(appAccountToken: string) {

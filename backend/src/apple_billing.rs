@@ -266,6 +266,15 @@ pub(super) async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub(super) async fn start(
+    user: AuthenticatedUser,
+    Extension(pool): Extension<Db>,
+    Json(payload): Json<PurchaseAttempt>,
+) -> Result<StatusCode, ApiError> {
+    billing_attempts::start_apple(&pool, user.user_id as i64, &payload.app_account_token).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn pending(
     user: AuthenticatedUser,
     Extension(pool): Extension<Db>,

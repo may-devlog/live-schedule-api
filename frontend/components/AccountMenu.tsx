@@ -8,7 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
-import { appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, syncApplePurchase } from '../utils/appleBilling';
+import { appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase } from '../utils/appleBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -137,6 +137,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         }
       } else {
         const { productId, appAccountToken } = await prepareApplePurchase();
+        await startApplePurchase(appAccountToken);
         const purchase = await appleBilling.purchase(productId, appAccountToken);
         if (purchase.state === 'cancelled' || purchase.state === 'not_started') {
           await cancelApplePurchase(appAccountToken);
