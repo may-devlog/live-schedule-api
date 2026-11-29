@@ -245,7 +245,7 @@ pub(super) async fn prepare(
     let token = billing_attempts::attempt_id();
     let token = billing_attempts::acquire(&pool, user_id, "apple", &token, None).await?;
     Ok(Json(
-        json!({"productId": config.product_id, "appAccountToken": token}),
+        json!({"productId": config.product_id, "appAccountToken": token, "launchId": billing_attempts::attempt_id()}),
     ))
 }
 
@@ -266,12 +266,33 @@ pub(super) async fn cancel(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StartPurchaseAttempt {
+    app_account_token: String,
+    launch_id: String,
+}
+
 pub(super) async fn start(
     user: AuthenticatedUser,
     Extension(pool): Extension<Db>,
-    Json(payload): Json<PurchaseAttempt>,
+    Json(payload): Json<StartPurchaseAttempt>,
 ) -> Result<StatusCode, ApiError> {
-    billing_attempts::start_apple(&pool, user.user_id as i64, &payload.app_account_token).await?;
+    if payload.launch_id.len() != 36
+        || !payload
+            .launch_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_apple_launch"));
+    }
+    billing_attempts::start_apple(
+        &pool,
+        user.user_id as i64,
+        &payload.app_account_token,
+        &payload.launch_id,
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

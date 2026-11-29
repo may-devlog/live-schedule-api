@@ -1,4 +1,5 @@
 import { requireOptionalNativeModule } from 'expo';
+import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import { authenticatedFetch, getApiUrl } from './api';
 
@@ -48,12 +49,19 @@ async function billingRequest(path: string, body?: object) {
   return data;
 }
 
-export async function prepareApplePurchase(): Promise<{ productId: string; appAccountToken: string }> {
+export async function prepareApplePurchase(): Promise<{ productId: string; appAccountToken: string; launchId: string }> {
   return billingRequest('/billing/apple/prepare');
 }
 
-export async function startApplePurchase(appAccountToken: string) {
-  await billingRequest('/billing/apple/start', { appAccountToken });
+export async function startApplePurchase(appAccountToken: string, newLaunchId: string) {
+  const key = `apple-billing.launch.${appAccountToken}`;
+  const savedLaunchId = await SecureStore.getItemAsync(key);
+  const launchId = savedLaunchId ?? newLaunchId;
+  if (!savedLaunchId) await SecureStore.setItemAsync(key, launchId);
+  await billingRequest('/billing/apple/start', { appAccountToken, launchId });
+  // Consume the identifier before opening StoreKit. A later launch must not
+  // reuse it once StoreKit may have received the purchase request.
+  await SecureStore.deleteItemAsync(key);
 }
 
 export async function cancelApplePurchase(appAccountToken: string) {

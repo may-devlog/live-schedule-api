@@ -37,7 +37,8 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
             attempt_id TEXT NOT NULL UNIQUE,
             expires_at INTEGER,
             stripe_session_id TEXT UNIQUE,
-            apple_state TEXT
+            apple_state TEXT,
+            apple_launch_id TEXT
         )",
     )
     .execute(pool)
@@ -51,6 +52,14 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await?;
         sqlx::query("UPDATE billing_attempts SET apple_state = 'resumed' WHERE provider = 'apple'")
+            .execute(pool)
+            .await?;
+    }
+    let has_launch_id: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('billing_attempts') WHERE name = 'apple_launch_id')",
+    ).fetch_one(pool).await?;
+    if !has_launch_id {
+        sqlx::query("ALTER TABLE billing_attempts ADD COLUMN apple_launch_id TEXT")
             .execute(pool)
             .await?;
     }
@@ -87,7 +96,7 @@ pub(super) async fn acquire(
          FROM users_with_billing_plan WHERE id = ? AND NOT subscription_in_progress
          ON CONFLICT(user_id) DO UPDATE SET provider = excluded.provider,
              attempt_id = excluded.attempt_id, expires_at = excluded.expires_at,
-             apple_state = excluded.apple_state
+             apple_state = excluded.apple_state, apple_launch_id = NULL
          WHERE billing_attempts.expires_at <= unixepoch('now')
              AND ((billing_attempts.provider = 'stripe' AND billing_attempts.stripe_session_id IS NULL)
                  OR (billing_attempts.provider = 'apple' AND billing_attempts.apple_state = 'prepared'))
@@ -186,18 +195,29 @@ pub(super) async fn release_attempt(
     Ok(())
 }
 
-pub(super) async fn start_apple(pool: &Db, user_id: i64, token: &str) -> Result<(), ApiError> {
+pub(super) async fn start_apple(
+    pool: &Db,
+    user_id: i64,
+    token: &str,
+    launch_id: &str,
+) -> Result<(), ApiError> {
     // A prepared lease alone never authorizes opening StoreKit. Once the app
     // has received permission to open it, keep both providers mutually exclusive.
     let result = sqlx::query(
         "UPDATE billing_attempts SET expires_at = NULL,
-             apple_state = CASE WHEN apple_state = 'prepared' THEN 'started' ELSE 'resumed' END
+             apple_state = CASE
+                 WHEN apple_state = 'prepared' THEN 'started'
+                 WHEN apple_launch_id = ? THEN apple_state
+                 ELSE 'resumed' END,
+             apple_launch_id = ?
          WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?
              AND apple_state IS NOT 'pending'
              AND (apple_state IS NOT 'prepared' OR expires_at > unixepoch('now'))
              AND EXISTS (SELECT 1 FROM users_with_billing_plan
                  WHERE id = billing_attempts.user_id AND NOT subscription_in_progress)",
     )
+    .bind(launch_id)
+    .bind(launch_id)
     .bind(user_id)
     .bind(token)
     .execute(pool)
@@ -352,8 +372,24 @@ mod tests {
                 .unwrap();
         assert_eq!(count, 1);
 
-        start_apple(&pool, 1, &resumed).await.unwrap();
+        start_apple(&pool, 1, &resumed, "launch-one").await.unwrap();
         cancel_apple(&pool, 1, &resumed).await.unwrap();
+        acquire(&pool, 1, "stripe", "after-cancel", None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_start_response_can_be_retried_and_cancelled() {
+        let (_file, pool) = pool().await;
+        let token = acquire(&pool, 1, "apple", "original", None).await.unwrap();
+        start_apple(&pool, 1, &token, "same-launch").await.unwrap();
+        let retry = acquire(&pool, 1, "apple", "fresh-prepare", None)
+            .await
+            .unwrap();
+        assert_eq!(retry, token);
+        start_apple(&pool, 1, &retry, "same-launch").await.unwrap();
+        cancel_apple(&pool, 1, &retry).await.unwrap();
         acquire(&pool, 1, "stripe", "after-cancel", None)
             .await
             .unwrap();
@@ -369,11 +405,11 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert!(start_apple(&pool, 1, &token).await.is_err());
+        assert!(start_apple(&pool, 1, &token, "launch-one").await.is_err());
         acquire(&pool, 1, "stripe", "replacement", None)
             .await
             .unwrap();
-        assert!(start_apple(&pool, 1, &token).await.is_err());
+        assert!(start_apple(&pool, 1, &token, "launch-one").await.is_err());
     }
 
     #[tokio::test]
@@ -382,19 +418,20 @@ mod tests {
         let token = acquire(&pool, 1, "apple", "first-launch", None)
             .await
             .unwrap();
-        start_apple(&pool, 1, &token).await.unwrap();
+        start_apple(&pool, 1, &token, "launch-one").await.unwrap();
         let retry = acquire(&pool, 1, "apple", "new-request", None)
             .await
             .unwrap();
         assert_eq!(retry, token);
-        start_apple(&pool, 1, &retry).await.unwrap();
+        start_apple(&pool, 1, &retry, "launch-two").await.unwrap();
+        start_apple(&pool, 1, &token, "launch-one").await.unwrap();
         cancel_apple(&pool, 1, &retry).await.unwrap();
         let (_, Json(err)) = acquire(&pool, 1, "stripe", "during-recovery", None)
             .await
             .unwrap_err();
         assert_eq!(err.error, "purchase_in_progress");
         mark_apple_pending(&pool, 1, &token).await.unwrap();
-        assert!(start_apple(&pool, 1, &token).await.is_err());
+        assert!(start_apple(&pool, 1, &token, "launch-one").await.is_err());
         let (_, Json(err)) = acquire(&pool, 1, "apple", "pending-retry", None)
             .await
             .unwrap_err();

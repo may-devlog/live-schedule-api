@@ -136,8 +136,8 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
           throw first.status === 'rejected' ? first.reason : new Error('購入情報を復元できませんでした。');
         }
       } else {
-        const { productId, appAccountToken } = await prepareApplePurchase();
-        await startApplePurchase(appAccountToken);
+        const { productId, appAccountToken, launchId } = await prepareApplePurchase();
+        await startApplePurchase(appAccountToken, launchId);
         const purchase = await appleBilling.purchase(productId, appAccountToken);
         if (purchase.state === 'cancelled' || purchase.state === 'not_started') {
           await cancelApplePurchase(appAccountToken);
