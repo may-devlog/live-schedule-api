@@ -121,7 +121,8 @@ pub(super) async fn acquire(
             "SELECT a.attempt_id FROM billing_attempts a
              JOIN users_with_billing_plan u ON u.id = a.user_id
              WHERE a.user_id = ? AND a.provider = 'apple'
-                 AND a.apple_state IS NOT 'pending' AND NOT u.subscription_in_progress",
+                 AND a.apple_state IS NOT 'pending' AND a.apple_state IS NOT 'support_review'
+                 AND NOT u.subscription_in_progress",
         )
         .bind(user_id)
         .fetch_optional(&mut *tx)
@@ -145,6 +146,9 @@ pub(super) async fn acquire(
         Some((true, _)) => error(StatusCode::CONFLICT, "already_premium"),
         Some((false, Some(state))) if provider == "apple" && state == "pending" => {
             error(StatusCode::CONFLICT, "apple_purchase_pending")
+        }
+        Some((false, Some(state))) if state == "support_review" => {
+            error(StatusCode::CONFLICT, "apple_purchase_support_review")
         }
         Some(_) => error(StatusCode::CONFLICT, "purchase_in_progress"),
         None => error(StatusCode::NOT_FOUND, "user_not_found"),
@@ -211,7 +215,7 @@ pub(super) async fn start_apple(
                  ELSE 'resumed' END,
              apple_launch_id = ?
          WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?
-             AND apple_state IS NOT 'pending'
+             AND apple_state IS NOT 'pending' AND apple_state IS NOT 'support_review'
              AND (apple_state IS NOT 'prepared' OR expires_at > unixepoch('now'))
              AND EXISTS (SELECT 1 FROM users_with_billing_plan
                  WHERE id = billing_attempts.user_id AND NOT subscription_in_progress)",
@@ -240,7 +244,7 @@ pub(super) async fn mark_apple_pending(
     sqlx::query(
         "UPDATE billing_attempts SET apple_state = 'pending'
          WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?
-             AND apple_state IN ('started', 'resumed')",
+             AND apple_state IN ('started', 'resumed', 'support_review')",
     )
     .bind(user_id)
     .bind(token)
@@ -249,18 +253,32 @@ pub(super) async fn mark_apple_pending(
     Ok(())
 }
 
-pub(super) async fn cancel_apple(pool: &Db, user_id: i64, token: &str) -> Result<(), sqlx::Error> {
+pub(super) async fn cancel_apple(
+    pool: &Db,
+    user_id: i64,
+    token: &str,
+) -> Result<bool, sqlx::Error> {
     // A replay can be cancelled even though the earlier StoreKit operation is
     // still unresolved. Only an isolated, first launch may release on cancel.
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "DELETE FROM billing_attempts WHERE user_id = ? AND provider = 'apple'
              AND attempt_id = ? AND apple_state IN ('prepared', 'started')",
     )
     .bind(user_id)
     .bind(token)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    let retained: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM billing_attempts
+         WHERE user_id = ? AND provider = 'apple' AND attempt_id = ?)",
+    )
+    .bind(user_id)
+    .bind(token)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(retained)
 }
 
 pub(super) async fn finish_checkout(pool: &Db, session_id: &str) -> Result<(), sqlx::Error> {
@@ -373,7 +391,7 @@ mod tests {
         assert_eq!(count, 1);
 
         start_apple(&pool, 1, &resumed, "launch-one").await.unwrap();
-        cancel_apple(&pool, 1, &resumed).await.unwrap();
+        assert!(!cancel_apple(&pool, 1, &resumed).await.unwrap());
         acquire(&pool, 1, "stripe", "after-cancel", None)
             .await
             .unwrap();
@@ -425,7 +443,7 @@ mod tests {
         assert_eq!(retry, token);
         start_apple(&pool, 1, &retry, "launch-two").await.unwrap();
         start_apple(&pool, 1, &token, "launch-one").await.unwrap();
-        cancel_apple(&pool, 1, &retry).await.unwrap();
+        assert!(cancel_apple(&pool, 1, &retry).await.unwrap());
         let (_, Json(err)) = acquire(&pool, 1, "stripe", "during-recovery", None)
             .await
             .unwrap_err();
@@ -457,6 +475,33 @@ mod tests {
         assert!(acquire(&pool, 1, "stripe", "new-stripe", Some(now + 90))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn support_review_blocks_new_launches_and_pending_invalidates_it() {
+        let (_file, pool) = pool().await;
+        let token = acquire(&pool, 1, "apple", "interrupted", None)
+            .await
+            .unwrap();
+        start_apple(&pool, 1, &token, "first").await.unwrap();
+        start_apple(&pool, 1, &token, "retry").await.unwrap();
+        sqlx::query("UPDATE billing_attempts SET apple_state = 'support_review' WHERE user_id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for provider in ["apple", "stripe"] {
+            let (_, Json(err)) = acquire(&pool, 1, provider, "blocked", None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.error, "apple_purchase_support_review");
+        }
+        assert!(start_apple(&pool, 1, &token, "another").await.is_err());
+        assert!(cancel_apple(&pool, 1, &token).await.unwrap());
+        mark_apple_pending(&pool, 1, &token).await.unwrap();
+        let (_, Json(err)) = acquire(&pool, 1, "apple", "blocked", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.error, "apple_purchase_pending");
     }
 
     #[tokio::test]

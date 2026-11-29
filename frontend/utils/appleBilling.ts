@@ -24,6 +24,8 @@ export const appleBilling = Platform.OS === 'ios' ? requireOptionalNativeModule<
 
 export const appleSubscriptionManagementUrl = 'https://apps.apple.com/account/subscriptions';
 
+export class ApplePurchaseNeedsSupport extends Error {}
+
 async function billingRequest(path: string, body?: object) {
   const response = await authenticatedFetch(getApiUrl(path), {
     method: 'POST',
@@ -36,6 +38,10 @@ async function billingRequest(path: string, body?: object) {
         throw new Error('契約中または支払い確認中の購読があります。');
       case 'apple_purchase_start_unavailable':
         throw new Error('購入手続きを開始できませんでした。登録ボタンからもう一度お試しください。');
+      case 'apple_purchase_cancel_unconfirmed':
+        throw new ApplePurchaseNeedsSupport('以前のApple購入が完了していない可能性があるため、Webでの購入を一時停止しています。Appleの購入状況を確認し、Webでの登録を希望する場合はお問い合わせください。');
+      case 'apple_purchase_support_review':
+        throw new ApplePurchaseNeedsSupport('Appleの購入状況を確認中です。受付済みのお問い合わせをご確認ください。');
       case 'apple_purchase_pending':
         throw new Error('購入の承認待ちです。承認後にプレミアムが有効になります。');
       case 'purchase_in_progress':

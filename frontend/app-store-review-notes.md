@@ -88,3 +88,9 @@ GenBGT is a personal schedule and travel-expense organizer. It does not provide 
 - Stripe Checkoutの通知に `checkout.session.completed` と `checkout.session.expired` を含めます。公開済みのCheckoutは作成から約32分で失効し、通知が届かなかった場合も、次回の購入開始時にStripeへ失効を照会します。
 - Appleの購入準備だけで中断した場合は、同じGenBGTアカウントで既存の購入枠を再利用できます。StoreKitの起動を許可していない枠は約5分で失効します。起動許可の応答が届かなかった場合は、同じiPadで再試行すると保存済みの起動IDで再照会できます。準備を再試行してから初めて購入シートを開いた場合も、キャンセルで枠を解除します。すでに一度起動を許可した手続きのキャンセルは、先行した購入の状態が不明なため枠を維持します。承認待ちと確認できた場合は新たな購入開始を止め、検証済み取引の同期を待ちます。承認の否認などで取引が届かない場合は、承認も請求も発生しないことをサポートで確認してから枠を解除します。
 - 初回導入時は、新しい購入処理を有効にする前に、旧コードで発行済みのStripe Checkoutが完了または失効していることを確認します。新しい処理では、購入枠に紐付いたCheckoutだけを利用者に返します。
+
+### Apple購入の中断後にWebで登録したい場合
+
+以前の起動結果が不明な状態で再開した購入をキャンセルすると、アプリは枠を保持したことを表示し、「お問い合わせ」に案内します。StoreKit 2には、中断した起動について未承認の購入が存在しないと確定する照会方法がないため、取引一覧が空であることだけを根拠に解除しません。
+
+サポートは該当のGenBGTユーザーを確認し、サーバー上で `python3 backend/scripts/review-apple-purchase.py <DBファイル> hold <ユーザーID>` を実行して新たな起動を一時停止します。Apple側で対象の購入が承認待ちでも請求済みでもないことを確認できた場合に限り、`python3 backend/scripts/review-apple-purchase.py <DBファイル> release <ユーザーID> <レビューID> --confirmed-no-pending-or-charge` で解除します。確認できない場合は解除せず、Appleでの再試行を案内する場合は同じ引数で `resume` を実行します。確認中に承認待ちや購入済みの取引が届いた場合は、レビューIDを使った解除もできません。

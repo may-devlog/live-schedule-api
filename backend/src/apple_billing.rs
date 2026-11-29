@@ -260,9 +260,16 @@ pub(super) async fn cancel(
     Extension(pool): Extension<Db>,
     Json(payload): Json<PurchaseAttempt>,
 ) -> Result<StatusCode, ApiError> {
-    billing_attempts::cancel_apple(&pool, user.user_id as i64, &payload.app_account_token)
-        .await
-        .map_err(database_error)?;
+    let retained =
+        billing_attempts::cancel_apple(&pool, user.user_id as i64, &payload.app_account_token)
+            .await
+            .map_err(database_error)?;
+    if retained {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "apple_purchase_cancel_unconfirmed",
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

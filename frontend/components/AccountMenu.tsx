@@ -8,7 +8,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
-import { appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase } from '../utils/appleBilling';
+import { ApplePurchaseNeedsSupport, appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase } from '../utils/appleBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -152,7 +152,14 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         }
       }
     } catch (error) {
-      showAlert('Appleの購入手続き', error instanceof Error ? error.message : '購入手続きを完了できませんでした。');
+      if (error instanceof ApplePurchaseNeedsSupport) {
+        Alert.alert('Appleの購入状況を確認してください', error.message, [
+          { text: '閉じる', style: 'cancel' },
+          { text: 'お問い合わせ', onPress: () => { onClose(); router.push('/contact'); } },
+        ]);
+      } else {
+        showAlert('Appleの購入手続き', error instanceof Error ? error.message : '購入手続きを完了できませんでした。');
+      }
     } finally {
       applePurchaseInFlight.current = false;
       setAppleBusy(false);
@@ -209,6 +216,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       const data = await response.json();
       if (!response.ok) {
         if (data.error === 'already_premium') throw new Error('契約中または支払い確認中の購読があります');
+        if (data.error === 'apple_purchase_support_review') throw new Error('Appleの購入状況を確認中です。受付済みのお問い合わせをご確認ください。');
         if (data.error === 'purchase_in_progress') throw new Error('別の購入手続きが進行中です。Stripeの購入画面が開いていれば、そちらから続けてください。');
         throw new Error('決済ページの作成に失敗しました');
       }
