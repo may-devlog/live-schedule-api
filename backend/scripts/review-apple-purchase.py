@@ -18,7 +18,18 @@ def main():
         command.add_argument("user_id", type=int)
         command.add_argument("review_id", type=uuid.UUID)
         if action == "release":
-            command.add_argument("--confirmed-no-pending-or-charge", required=True, action="store_true")
+            command.add_argument(
+                "--confirmed-all-apple-purchase-flows-ended",
+                required=True,
+                action="store_true",
+                help="Confirm that all previously authorized Apple purchase flows have ended on every device",
+            )
+            command.add_argument(
+                "--confirmed-no-pending-or-charge",
+                required=True,
+                action="store_true",
+                help="Confirm no Apple purchase is pending or charged after all purchase flows have ended",
+            )
     args = parser.parse_args()
 
     with sqlite3.connect(args.database.resolve().as_uri() + "?mode=rw", uri=True) as db:

@@ -93,4 +93,7 @@ GenBGT is a personal schedule and travel-expense organizer. It does not provide 
 
 以前の起動結果が不明な状態で再開した購入をキャンセルすると、アプリは枠を保持したことを表示し、「お問い合わせ」に案内します。StoreKit 2には、中断した起動について未承認の購入が存在しないと確定する照会方法がないため、取引一覧が空であることだけを根拠に解除しません。
 
-サポートは該当のGenBGTユーザーを確認し、サーバー上で `python3 backend/scripts/review-apple-purchase.py <DBファイル> hold <ユーザーID>` を実行して新たな起動を一時停止します。Apple側で対象の購入が承認待ちでも請求済みでもないことを確認できた場合に限り、`python3 backend/scripts/review-apple-purchase.py <DBファイル> release <ユーザーID> <レビューID> --confirmed-no-pending-or-charge` で解除します。確認できない場合は解除せず、Appleでの再試行を案内する場合は同じ引数で `resume` を実行します。確認中に承認待ちや購入済みの取引が届いた場合は、レビューIDを使った解除もできません。
+1. サポートは該当のGenBGTユーザーを確認し、`python3 backend/scripts/review-apple-purchase.py <DBファイル> hold <ユーザーID>` で新たな起動許可を止めます。すでに起動許可を受けた端末には引き続き購入画面が表示される可能性があります。
+2. `hold` の後で、該当のGenBGTアカウントでApple購入を試したすべての端末を利用者に確認します。開いているApple購入画面は購入を確定せずキャンセルし、許可済みの購入操作がすべて終了したことを確認します。別端末にアクセスできないなど、終了を確認できない場合は枠を解除しません。
+3. すべての購入操作の終了を確認した後で、Apple側に承認待ちや請求済みの購入がないことを改めて確認します。両方を確認できた場合に限り、`python3 backend/scripts/review-apple-purchase.py <DBファイル> release <ユーザーID> <レビューID> --confirmed-all-apple-purchase-flows-ended --confirmed-no-pending-or-charge` を実行します。確認中にアプリから承認待ちが報告されたり、購入済みの取引が同期されたりした場合は、このレビューIDでの解除は拒否されます。
+4. 確認できず、利用者がAppleでの再試行を希望する場合は、`python3 backend/scripts/review-apple-purchase.py <DBファイル> resume <ユーザーID> <レビューID>` で確認状態を終了します。Appleの購入枠は保持されるため、Stripeでの購入は引き続きブロックされます。
