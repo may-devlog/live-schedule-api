@@ -10,16 +10,19 @@ export type ApplePurchase = {
   environment: string;
 };
 
+export type ApplePrice = { displayPrice: string; currencyCode: string };
+
 type PurchaseResult =
   | ({ state: 'purchased' } & ApplePurchase)
   | { state: 'pending' | 'cancelled' | 'not_started' };
 
 export const appleBilling = Platform.OS === 'ios' ? requireOptionalNativeModule<{
-  displayPrice(productId: string): Promise<string | null>;
+  displayPrice(productId: string): Promise<ApplePrice | null>;
   purchase(productId: string, accountToken: string): Promise<PurchaseResult>;
   purchases(restore: boolean): Promise<ApplePurchase[]>;
   finish(transactionId: string): Promise<void>;
   addListener(event: 'transactionUpdated', listener: (purchase: ApplePurchase) => void): { remove(): void };
+  addListener(event: 'storefrontUpdated', listener: (storefront: { countryCode: string }) => void): { remove(): void };
 }>('GenBGTAppleBilling') : null;
 
 export const appleSubscriptionManagementUrl = 'https://apps.apple.com/account/subscriptions';

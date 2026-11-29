@@ -4,12 +4,13 @@ import StoreKit
 
 public class GenBGTAppleBillingModule: Module {
   private var updates: Task<Void, Never>?
+  private var storefrontUpdates: Task<Void, Never>?
 
   public func definition() -> ModuleDefinition {
     Name("GenBGTAppleBilling")
-    Events("transactionUpdated")
+    Events("transactionUpdated", "storefrontUpdated")
 
-    OnStartObserving { [weak self] in
+    OnStartObserving("transactionUpdated") { [weak self] in
       self?.updates = Task { [weak self] in
         for await result in Transaction.updates {
           guard case .verified(let transaction) = result else { continue }
@@ -18,19 +19,33 @@ public class GenBGTAppleBillingModule: Module {
       }
     }
 
-    OnStopObserving { [weak self] in
+    OnStopObserving("transactionUpdated") { [weak self] in
       self?.updates?.cancel()
       self?.updates = nil
     }
 
-    AsyncFunction("displayPrice") { (productId: String) async throws -> String? in
+    OnStartObserving("storefrontUpdated") { [weak self] in
+      self?.storefrontUpdates = Task { [weak self] in
+        for await storefront in Storefront.updates {
+          self?.sendEvent("storefrontUpdated", ["countryCode": storefront.countryCode])
+        }
+      }
+    }
+
+    OnStopObserving("storefrontUpdated") { [weak self] in
+      self?.storefrontUpdates?.cancel()
+      self?.storefrontUpdates = nil
+    }
+
+    AsyncFunction("displayPrice") { (productId: String) async throws -> [String: String]? in
       do {
         let products = try await Product.products(for: [productId])
 #if DEBUG
         let ids = products.map(\.id).joined(separator: ", ")
         NSLog("[AppleBilling] StoreKit products for %@: %@", productId, ids.isEmpty ? "(none)" : ids)
 #endif
-        return products.first?.displayPrice
+        guard let product = products.first else { return nil }
+        return ["displayPrice": product.displayPrice, "currencyCode": product.priceFormatStyle.currencyCode]
       } catch {
 #if DEBUG
         let storeError = error as NSError
