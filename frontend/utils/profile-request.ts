@@ -16,7 +16,7 @@ export function fetchProfile(authenticated: boolean, shareId?: string): Promise<
 
   const request = (authenticated
     ? authenticatedFetch(getApiUrl('/auth/profile'))
-    : fetch(getApiUrl(`/share/${shareId}/profile`)))
+    : authenticatedFetch(getApiUrl(`/share/${shareId}/profile`)))
     .then((response) => response.ok ? response.json() : null)
     .finally(() => inFlight.delete(key));
 

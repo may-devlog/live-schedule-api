@@ -118,9 +118,11 @@ export function BrandWordmark({ light, compact = false }: { light?: boolean; com
 
 export function PublicHeader({ active = 'archive', homePath = '/', archivePath, showNav = true }: { active?: 'home' | 'archive' | 'none'; homePath?: string; archivePath?: string; showNav?: boolean }) {
   const router = useRouter();
+  const { isAuthenticated, isLoading } = useAuth();
   const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const narrow = width < 720;
+  const isSharedPage = homePath.startsWith('/share/');
 
   if (Platform.OS !== 'web') return <NativeTopSpacer />;
 
@@ -144,16 +146,24 @@ export function PublicHeader({ active = 'archive', homePath = '/', archivePath, 
             )}
           </View>
         )}
-        <View style={styles.headerActions}>
-          {!narrow && (
-            <TouchableOpacity style={[styles.primaryButton, { backgroundColor: colors.accent }]} onPress={() => router.push('/register')}>
-              <Text style={[styles.primaryButtonText, { color: colors.accentContrastText }]}>無料ではじめる</Text>
+        {isSharedPage && isAuthenticated ? (
+          <View style={styles.headerActions}>
+            <TouchableOpacity style={[styles.outlineButton, { borderColor: colors.accent }]} onPress={() => router.push('/')}>
+              <Text style={[styles.outlineButtonText, { color: colors.accent }]}>自分の予定へ</Text>
             </TouchableOpacity>
-          )}
-          <TouchableOpacity style={[styles.outlineButton, { borderColor: colors.accent }]} onPress={() => router.push('/login')}>
-            <Text style={[styles.outlineButtonText, { color: colors.accent }]}>ログイン</Text>
-          </TouchableOpacity>
-        </View>
+          </View>
+        ) : (!isSharedPage || !isLoading) && (
+          <View style={styles.headerActions}>
+            {!narrow && (
+              <TouchableOpacity style={[styles.primaryButton, { backgroundColor: colors.accent }]} onPress={() => router.push('/register')}>
+                <Text style={[styles.primaryButtonText, { color: colors.accentContrastText }]}>無料ではじめる</Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity style={[styles.outlineButton, { borderColor: colors.accent }]} onPress={() => router.push('/login')}>
+              <Text style={[styles.outlineButtonText, { color: colors.accent }]}>ログイン</Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </View>
     </View>
   );

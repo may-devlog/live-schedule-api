@@ -1,0 +1,22 @@
+# EAS archives the Git root. The Expo app has no dependencies outside frontend.
+/*
+!/frontend
+/frontend/node_modules/
+/frontend/.expo/
+/frontend/.expo-shared/
+/frontend/dist/
+/frontend/web-build/
+/frontend/ios/
+/frontend/android/
+/frontend/store-assets/
+/frontend/Expo-Go-*.app/
+*.aab
+*.apk
+.env
+.env.*
+*.jks
+*.keystore
+credentials.json
+*.log
+*.tmp
+.DS_Store

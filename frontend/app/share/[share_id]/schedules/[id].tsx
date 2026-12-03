@@ -1,3 +1,4 @@
+import { ShareModerationActions } from '../../../../components/ShareModerationActions';
 // app/share/[share_id]/schedules/[id].tsx - 共有ページ用の詳細画面（閲覧専用）
 import { useLocalSearchParams, useRouter } from "expo-router";
 import React, { useEffect, useState } from "react";
@@ -124,7 +125,7 @@ export default function SharedScheduleDetailScreen({ authenticated = false, sche
         found = matched;
         setAllSchedules(allData);
       } else {
-        const res = await fetch(getApiUrl(`/share/${share_id}/schedules/${id}`));
+        const res = await authenticatedFetch(getApiUrl(`/share/${share_id}/schedules/${id}`));
         if (!res.ok) {
           if (res.status === 404) throw new Error("スケジュールが見つかりません");
           throw new Error(`status: ${res.status}`);
@@ -135,7 +136,7 @@ export default function SharedScheduleDetailScreen({ authenticated = false, sche
 
       // 全スケジュールを取得（関連スケジュール表示用）
       if (!authenticated) {
-        const allRes = await fetch(getApiUrl(`/share/${share_id}`));
+        const allRes = await authenticatedFetch(getApiUrl(`/share/${share_id}`));
         if (allRes.ok) {
         const allData: ScheduleLike[] = await allRes.json();
         setAllSchedules(allData);
@@ -702,6 +703,7 @@ export default function SharedScheduleDetailScreen({ authenticated = false, sche
       >
         <View style={styles.scrollContent}>
 
+        {!authenticated && <ShareModerationActions shareId={share_id} />}
         {/* イベント概要 */}
         <View style={[styles.heroCard, isMobile && styles.heroCardMobile]}>
           <View style={styles.heroCopy}>

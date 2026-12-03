@@ -33,7 +33,7 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS billing_attempts (
             user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-            provider TEXT NOT NULL CHECK (provider IN ('stripe', 'apple')),
+            provider TEXT NOT NULL CHECK (provider IN ('stripe', 'apple', 'google_play')),
             attempt_id TEXT NOT NULL UNIQUE,
             expires_at INTEGER,
             stripe_session_id TEXT UNIQUE,
@@ -63,6 +63,42 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
             .execute(pool)
             .await?;
     }
+    let schema: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'billing_attempts'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !schema.contains("'google_play'") {
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "CREATE TABLE billing_attempts_new (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL CHECK (provider IN ('stripe', 'apple', 'google_play')),
+                attempt_id TEXT NOT NULL UNIQUE,
+                expires_at INTEGER,
+                stripe_session_id TEXT UNIQUE,
+                apple_state TEXT,
+                apple_launch_id TEXT
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO billing_attempts_new (user_id, provider, attempt_id, expires_at,
+                 stripe_session_id, apple_state, apple_launch_id)
+             SELECT user_id, provider, attempt_id, expires_at, stripe_session_id,
+                 apple_state, apple_launch_id FROM billing_attempts",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DROP TABLE billing_attempts")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("ALTER TABLE billing_attempts_new RENAME TO billing_attempts")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS apple_purchase_tokens (
             token TEXT PRIMARY KEY,
@@ -85,7 +121,7 @@ pub(super) async fn acquire(
 ) -> Result<String, ApiError> {
     clear_expired_checkout(pool, user_id).await?;
     let mut tx = pool.begin().await.map_err(database_error)?;
-    let expires_at = if provider == "apple" {
+    let expires_at = if matches!(provider, "apple" | "google_play") {
         Some(Utc::now().timestamp() + 5 * 60)
     } else {
         expires_at
@@ -99,7 +135,8 @@ pub(super) async fn acquire(
              apple_state = excluded.apple_state, apple_launch_id = NULL
          WHERE billing_attempts.expires_at <= unixepoch('now')
              AND ((billing_attempts.provider = 'stripe' AND billing_attempts.stripe_session_id IS NULL)
-                 OR (billing_attempts.provider = 'apple' AND billing_attempts.apple_state = 'prepared'))
+                 OR (billing_attempts.provider = 'apple' AND billing_attempts.apple_state = 'prepared')
+                 OR billing_attempts.provider = 'google_play')
          RETURNING attempt_id",
     )
     .bind(provider).bind(attempt).bind(expires_at).bind(provider).bind(user_id)
@@ -196,6 +233,29 @@ pub(super) async fn release_attempt(
     .bind(attempt)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+pub(super) async fn start_google_play(
+    pool: &Db,
+    user_id: i64,
+    attempt: &str,
+) -> Result<(), ApiError> {
+    let result = sqlx::query(
+        "UPDATE billing_attempts SET expires_at = NULL
+         WHERE user_id = ? AND provider = 'google_play' AND attempt_id = ?
+             AND expires_at > unixepoch('now')
+             AND EXISTS (SELECT 1 FROM users_with_billing_plan
+                 WHERE id = billing_attempts.user_id AND NOT subscription_in_progress)",
+    )
+    .bind(user_id)
+    .bind(attempt)
+    .execute(pool)
+    .await
+    .map_err(database_error)?;
+    if result.rows_affected() == 0 {
+        return Err(error(StatusCode::CONFLICT, "purchase_in_progress"));
+    }
     Ok(())
 }
 
@@ -369,6 +429,82 @@ mod tests {
             .await
             .unwrap();
         acquire(&pool, 1, loser, loser_attempt, loser_expiry)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn google_play_replaces_expired_preparation_and_blocks_other_providers_after_start() {
+        let (_file, pool) = pool().await;
+        acquire(&pool, 1, "apple", "old-apple", None).await.unwrap();
+        sqlx::query("UPDATE billing_attempts SET expires_at = unixepoch('now') - 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (play, stripe) = tokio::join!(
+            acquire(&pool, 1, "google_play", "play", None),
+            acquire(
+                &pool,
+                1,
+                "stripe",
+                "stripe",
+                Some(Utc::now().timestamp() + 60)
+            ),
+        );
+        assert_ne!(play.is_ok(), stripe.is_ok());
+        if stripe.is_ok() {
+            release_attempt(&pool, 1, "stripe", "stripe").await.unwrap();
+            acquire(&pool, 1, "google_play", "play", None)
+                .await
+                .unwrap();
+        }
+        assert!(start_apple(&pool, 1, "old-apple", "late").await.is_err());
+        start_google_play(&pool, 1, "play").await.unwrap();
+        assert!(start_google_play(&pool, 1, "play").await.is_err());
+        release_attempt(&pool, 1, "google_play", "stale")
+            .await
+            .unwrap();
+        for provider in ["stripe", "apple", "google_play"] {
+            assert!(acquire(&pool, 1, provider, "other", None).await.is_err());
+        }
+        release_attempt(&pool, 1, "google_play", "play")
+            .await
+            .unwrap();
+        acquire(&pool, 1, "apple", "next", None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_existing_reservations_and_enables_google_play() {
+        let (_file, pool) = pool().await;
+        sqlx::query("DROP TABLE billing_attempts")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE billing_attempts (
+                user_id INTEGER PRIMARY KEY, provider TEXT CHECK (provider IN ('stripe', 'apple')),
+                attempt_id TEXT UNIQUE, expires_at INTEGER, stripe_session_id TEXT UNIQUE,
+                apple_state TEXT, apple_launch_id TEXT
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO billing_attempts VALUES (1, 'apple', 'pending', NULL, NULL, 'pending', 'launch')",
+        ).execute(&pool).await.unwrap();
+        init(&pool).await.unwrap();
+        init(&pool).await.unwrap();
+        let reservation: (String, String) = sqlx::query_as(
+            "SELECT apple_state, apple_launch_id FROM billing_attempts WHERE attempt_id = 'pending'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(reservation, ("pending".into(), "launch".into()));
+        assert!(acquire(&pool, 1, "google_play", "blocked", None)
+            .await
+            .is_err());
+        release_attempt(&pool, 1, "apple", "pending").await.unwrap();
+        acquire(&pool, 1, "google_play", "accepted", None)
             .await
             .unwrap();
     }

@@ -13,6 +13,7 @@ import 'react-native-reanimated';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { ThemeProvider as AppThemeProvider, useTheme } from '@/contexts/ThemeContext';
 import { appleBilling, syncApplePurchase, type ApplePurchase } from '@/utils/appleBilling';
+import { cancelGooglePlayPurchase, googlePlayBilling, syncGooglePlayPurchase } from '@/utils/googlePlayBilling';
 import { authenticatedFetch, getApiUrl } from '@/utils/api';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 
@@ -27,7 +28,51 @@ function RootLayoutNav() {
   const { scheme } = useTheme();
   const pathname = usePathname();
   const router = useRouter();
-  const { token } = useAuth();
+  const { token, email } = useAuth();
+
+  useEffect(() => {
+    const billing = googlePlayBilling;
+    if (!billing || !token || !email) return;
+    let active = true;
+    let recovering = false;
+    const recoverPurchases = async () => {
+      if (recovering) return;
+      recovering = true;
+      try {
+        if (active) await restorePurchases().catch(() => {});
+        const attempts = await billing.unlaunchedPurchasesAfterRestart(email);
+        for (const attempt of attempts) {
+          if (!active) return;
+          await cancelGooglePlayPurchase(attempt);
+          await billing.forgetUnlaunchedPurchase(email, attempt);
+        }
+      } finally {
+        recovering = false;
+      }
+    };
+    const restorePurchases = async () => {
+      const response = await authenticatedFetch(getApiUrl('/auth/plan-status'));
+      if (!response.ok || !active) return;
+      const { google_play_product_id: productId } = await response.json();
+      if (!productId || !active) return;
+      const purchases = await billing.purchases();
+      if (!active) return;
+      await Promise.allSettled(purchases.filter(purchase =>
+        purchase.productIds.includes(productId)
+      ).map(async purchase => {
+        await syncGooglePlayPurchase(purchase);
+        if (purchase.attemptId) await billing.forgetUnlaunchedPurchase(email, purchase.attemptId);
+      }));
+    };
+    const appState = AppState.addEventListener('change', state => {
+      if (state === 'active') recoverPurchases().catch(() => {});
+    });
+    recoverPurchases().catch(() => {});
+    return () => {
+      active = false;
+      appState.remove();
+    };
+  }, [token, email]);
 
   useEffect(() => {
     const billing = appleBilling;

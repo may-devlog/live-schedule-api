@@ -4,7 +4,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import React from "react";
 import { View, StyleSheet, Text } from "react-native";
 import type { Schedule } from "../../../HomeScreen";
-import { getApiUrl } from "../../../../utils/api";
+import { authenticatedFetch, getApiUrl } from "../../../../utils/api";
 import { SharedArchivePage } from "../../../../components/SharedArchivePage";
 import { useTheme, type ThemeColors } from "../../../../contexts/ThemeContext";
 
@@ -26,7 +26,7 @@ export default function SharedYearScreen() {
   const fetchAvailableYears = async (): Promise<number[]> => {
     try {
       const url = getApiUrl(`/share/${share_id}`);
-      const res = await fetch(url);
+      const res = await authenticatedFetch(url);
       if (!res.ok) return [];
 
       const data: Schedule[] = await res.json();
@@ -58,7 +58,7 @@ export default function SharedYearScreen() {
   // スケジュールを取得する関数
   const fetchSchedules = async (year: string): Promise<Schedule[]> => {
     const url = getApiUrl(`/share/${share_id}`);
-    const res = await fetch(url);
+    const res = await authenticatedFetch(url);
 
     if (!res.ok) throw new Error(`status: ${res.status}`);
 

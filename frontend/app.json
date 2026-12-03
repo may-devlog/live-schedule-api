@@ -22,7 +22,7 @@
     },
     "android": {
       "package": "com.genbgt.app",
-      "versionCode": 37,
+      "versionCode": 43,
       "adaptiveIcon": {
         "backgroundColor": "#18181B",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
