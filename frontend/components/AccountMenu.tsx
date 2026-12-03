@@ -211,16 +211,19 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         for (const purchase of purchases) await syncGooglePlayPurchase(purchase);
         await fetchPlanStatus();
         showAlert('Google Playの購入情報を確認しました');
-      } else if (googleOffer) {
+      } else if (googleOffer && email) {
         googlePurchaseInFlight.current = true;
         const { productId, accountId, attemptId } = await prepareGooglePlayPurchase();
         try {
+          await googlePlayBilling.rememberUnlaunchedPurchase(email, attemptId);
           await startGooglePlayPurchase(attemptId);
           googlePurchaseAttempt.current = attemptId;
-          await googlePlayBilling.purchase(productId, googleOffer.offerToken, accountId, attemptId);
+          await googlePlayBilling.purchase(productId, googleOffer.offerToken, accountId, attemptId, email);
         } catch (error) {
           // No billing UI was opened when start or the native launch rejects.
-          await cancelGooglePlayPurchase(attemptId).catch(() => {});
+          await cancelGooglePlayPurchase(attemptId)
+            .then(() => googlePlayBilling?.forgetUnlaunchedPurchase(email, attemptId))
+            .catch(() => {});
           throw error;
         }
       }

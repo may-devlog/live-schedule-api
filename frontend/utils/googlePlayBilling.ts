@@ -19,7 +19,10 @@ export type GooglePlayPurchase = {
 export const googlePlayBilling = Platform.OS === 'android'
   ? requireOptionalNativeModule<{
       offers(productId: string): Promise<GooglePlayOffer[]>;
-      purchase(productId: string, offerToken: string, accountId: string, attemptId: string): Promise<void>;
+      purchase(productId: string, offerToken: string, accountId: string, attemptId: string, email: string): Promise<void>;
+      rememberUnlaunchedPurchase(email: string, attemptId: string): Promise<void>;
+      unlaunchedPurchasesAfterRestart(email: string): Promise<string[]>;
+      forgetUnlaunchedPurchase(email: string, attemptId: string): Promise<void>;
       purchases(): Promise<GooglePlayPurchase[]>;
       addListener(event: 'onPurchaseUpdate', listener: (update: {
         responseCode: number;

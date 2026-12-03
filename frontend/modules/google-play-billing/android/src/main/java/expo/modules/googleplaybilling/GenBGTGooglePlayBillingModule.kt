@@ -1,5 +1,7 @@
 package expo.modules.googleplaybilling
 
+import android.content.Context
+import java.util.UUID
 import com.android.billingclient.api.BillingClient
 import com.android.billingclient.api.BillingClientStateListener
 import com.android.billingclient.api.BillingFlowParams
@@ -22,6 +24,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 class GenBGTGooglePlayBillingModule : Module() {
+  companion object {
+    // Shared by module instances in this process, but changes after process death.
+    private val processId = UUID.randomUUID().toString()
+  }
+
+  private fun purchaseRecovery() = (appContext.reactContext
+    ?: throw CodedException("React context is unavailable"))
+    .getSharedPreferences("genbgt_google_play_recovery", Context.MODE_PRIVATE)
+
+  private fun recoveryKey(email: String, attemptId: String) = "${email.trim().lowercase()}:$attemptId"
+
   private val connectionLock = Mutex()
   private var client: BillingClient? = null
 
@@ -48,7 +61,24 @@ class GenBGTGooglePlayBillingModule : Module() {
       }
     }
 
-    AsyncFunction("purchase") Coroutine { productId: String, offerToken: String, accountId: String, attemptId: String ->
+    AsyncFunction("rememberUnlaunchedPurchase") { email: String, attemptId: String ->
+      check(purchaseRecovery().edit().putString(recoveryKey(email, attemptId), processId).commit()) {
+        "Could not record the Google Play purchase attempt"
+      }
+    }
+
+    AsyncFunction("unlaunchedPurchasesAfterRestart") { email: String ->
+      val prefix = recoveryKey(email, "")
+      purchaseRecovery().all.mapNotNull { (key, value) ->
+        key.takeIf { it.startsWith(prefix) && value != processId }?.removePrefix(prefix)
+      }
+    }
+
+    AsyncFunction("forgetUnlaunchedPurchase") { email: String, attemptId: String ->
+      purchaseRecovery().edit().remove(recoveryKey(email, attemptId)).apply()
+    }
+
+    AsyncFunction("purchase") Coroutine { productId: String, offerToken: String, accountId: String, attemptId: String, email: String ->
       val product = subscription(productId)
       if (product.subscriptionOfferDetails.orEmpty().none { it.offerToken == offerToken }) {
         throw CodedException("The selected subscription offer is unavailable")
@@ -65,7 +95,12 @@ class GenBGTGooglePlayBillingModule : Module() {
       withContext(Dispatchers.Main) {
         val activity = appContext.currentActivity
           ?: throw CodedException("There is no foreground activity")
-        requireSuccess(connectedClient().launchBillingFlow(activity, params))
+        val billing = connectedClient()
+        // Once Play might have opened, an absent purchase is not proof of cancellation.
+        check(purchaseRecovery().edit().remove(recoveryKey(email, attemptId)).commit()) {
+          "Could not update the Google Play purchase attempt"
+        }
+        requireSuccess(billing.launchBillingFlow(activity, params))
       }
     }
 

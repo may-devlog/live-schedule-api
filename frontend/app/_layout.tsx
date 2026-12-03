@@ -13,7 +13,7 @@ import 'react-native-reanimated';
 import { AuthProvider, useAuth } from '@/contexts/AuthContext';
 import { ThemeProvider as AppThemeProvider, useTheme } from '@/contexts/ThemeContext';
 import { appleBilling, syncApplePurchase, type ApplePurchase } from '@/utils/appleBilling';
-import { googlePlayBilling, syncGooglePlayPurchase } from '@/utils/googlePlayBilling';
+import { cancelGooglePlayPurchase, googlePlayBilling, syncGooglePlayPurchase } from '@/utils/googlePlayBilling';
 import { authenticatedFetch, getApiUrl } from '@/utils/api';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 
@@ -28,13 +28,29 @@ function RootLayoutNav() {
   const { scheme } = useTheme();
   const pathname = usePathname();
   const router = useRouter();
-  const { token } = useAuth();
+  const { token, email } = useAuth();
 
   useEffect(() => {
     const billing = googlePlayBilling;
-    if (!billing || !token) return;
+    if (!billing || !token || !email) return;
     let active = true;
+    let recovering = false;
     const recoverPurchases = async () => {
+      if (recovering) return;
+      recovering = true;
+      try {
+        const attempts = await billing.unlaunchedPurchasesAfterRestart(email);
+        for (const attempt of attempts) {
+          if (!active) return;
+          await cancelGooglePlayPurchase(attempt);
+          await billing.forgetUnlaunchedPurchase(email, attempt);
+        }
+        if (active) await restorePurchases();
+      } finally {
+        recovering = false;
+      }
+    };
+    const restorePurchases = async () => {
       const response = await authenticatedFetch(getApiUrl('/auth/plan-status'));
       if (!response.ok || !active) return;
       const { google_play_product_id: productId } = await response.json();
@@ -53,7 +69,7 @@ function RootLayoutNav() {
       active = false;
       appState.remove();
     };
-  }, [token]);
+  }, [token, email]);
 
   useEffect(() => {
     const billing = appleBilling;
