@@ -18,6 +18,7 @@ import { isJapaneseHolidayDate, ScheduleCalendar } from '../../components/Schedu
 import { NotionTag } from '../../components/notion-tag';
 import { AppHeader, PublicFooter, PublicHeader } from '../../components/GenBGTBrand';
 import { useTheme, type ThemeColors } from '../../contexts/ThemeContext';
+import { ShareModerationActions } from '../../components/ShareModerationActions';
 import { AppTabBar } from '../../components/AppTabBar';
 import { authenticatedFetch, getApiUrl } from '../../utils/api';
 import { fetchAreaColors } from '../../utils/fetch-area-colors';
@@ -59,7 +60,7 @@ export default function SharedScheduleScreen({ authenticated = false }: Schedule
       setError(null);
       const res = authenticated
         ? await authenticatedFetch(getApiUrl('/schedules?include_canceled=true'))
-        : await fetch(getApiUrl(`/share/${share_id}`));
+        : await authenticatedFetch(getApiUrl(`/share/${share_id}`));
       if (!res.ok) {
         const body = await res.text();
         let message = `サーバーエラー (${res.status})`;
@@ -171,6 +172,7 @@ export default function SharedScheduleScreen({ authenticated = false }: Schedule
             </TouchableOpacity>
           </View>
 
+          {!authenticated && <ShareModerationActions shareId={share_id} />}
           <View style={styles.calendarSection}>
             <Text style={styles.pageTitle}>SCHEDULE</Text>
             <ScheduleCalendar schedules={schedules} isPublic={!authenticated} onSchedulePress={(item) => router.push(authenticated ? `/live/${item.user_seq}` : `/share/${share_id}/schedules/${item.id}`)} />

@@ -1,4 +1,6 @@
 mod apple_billing;
+mod google_play_billing;
+mod share_moderation;
 mod billing_attempts;
 
 #[allow(unused_imports)]
@@ -3171,8 +3173,8 @@ async fn get_plan_status(
     user: AuthenticatedUser,
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let row: Option<(String, Option<String>, i32, Option<String>, bool, bool)> = sqlx::query_as(
-        "SELECT billing_plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress FROM users_with_billing_plan WHERE id = ?"
+    let row: Option<(String, Option<String>, i32, Option<String>, bool, bool, bool)> = sqlx::query_as(
+        "SELECT billing_plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress, has_google_play_subscription FROM users_with_billing_plan WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3187,7 +3189,7 @@ async fn get_plan_status(
         )
     })?;
 
-    let Some((plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress)) = row else {
+    let Some((plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress, has_google_play_subscription)) = row else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -3216,8 +3218,10 @@ async fn get_plan_status(
         "trial_started_at": trial_started_at,
         "has_stripe_subscription": has_stripe_subscription,
         "has_apple_subscription": has_apple_subscription,
+        "has_google_play_subscription": has_google_play_subscription,
         "subscription_in_progress": subscription_in_progress,
-        "apple_product_id": apple_billing::product_id()
+        "apple_product_id": apple_billing::product_id(),
+        "google_play_product_id": google_play_billing::product_id(user.user_id as i64)
     })))
 }
 
@@ -8759,6 +8763,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/billing/create-checkout-session", post(create_checkout_session))
         .route("/billing/create-portal-session", post(create_portal_session))
         .route("/billing/webhook", post(stripe_webhook))
+        .route("/billing/google-play/prepare", post(google_play_billing::prepare))
+        .route("/billing/google-play/sync", post(google_play_billing::sync))
         .route("/billing/apple/prepare", post(apple_billing::prepare))
         .route("/billing/apple/start", post(apple_billing::start))
         .route("/billing/apple/cancel", post(apple_billing::cancel))
@@ -8770,15 +8776,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/auth/account", delete(delete_account))
         .route("/masked-locations", get(list_masked_locations).post(create_masked_location))
         .route("/masked-locations/:id", put(update_masked_location).delete(delete_masked_location))
-        .route("/share/:share_id", get(get_shared_schedules))
-        .route("/share/search-user", get(search_shared_user))
-        .route("/share/:share_id/profile", get(get_shared_profile))
-        .route("/share/:share_id/schedules/:id", get(get_shared_schedule))
-        .route("/share/:share_id/traffic", get(list_shared_traffics))
-        .route("/share/:share_id/traffic/:id", get(get_shared_traffic))
-        .route("/share/:share_id/select-options/:type", get(get_shared_select_options))
-        .route("/share/:share_id/stay-select-options/:type", get(get_shared_stay_select_options))
-        .route("/share/:share_id/stay/:id", get(get_shared_stay))
+        .merge(
+            Router::new()
+                .route("/share/:share_id", get(get_shared_schedules))
+                .route("/share/search-user", get(search_shared_user))
+                .route("/share/:share_id/profile", get(get_shared_profile))
+                .route("/share/:share_id/schedules/:id", get(get_shared_schedule))
+                .route("/share/:share_id/traffic", get(list_shared_traffics))
+                .route("/share/:share_id/traffic/:id", get(get_shared_traffic))
+                .route("/share/:share_id/select-options/:type", get(get_shared_select_options))
+                .route("/share/:share_id/stay-select-options/:type", get(get_shared_stay_select_options))
+                .route("/share/:share_id/stay/:id", get(get_shared_stay))
+                .route_layer(axum::middleware::from_fn(share_moderation::check_block)),
+        )
+        .route("/share/:share_id/block", post(share_moderation::block))
+        .route("/auth/share-blocks", get(share_moderation::blocks))
+        .route("/auth/share-blocks/:id", delete(share_moderation::unblock))
+        .route("/share/:share_id/report", post(share_moderation::report))
         .route("/public/schedules", get(list_public_schedules))
         .route("/public/schedules/:id", get(get_public_schedule))
         .route("/public/traffic", get(list_public_traffics))
@@ -8821,6 +8835,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Server running at http://{}:{}", bind_host, port);
 
     tokio::spawn(apple_billing::reconcile(pool.clone()));
+    tokio::spawn(google_play_billing::reconcile(pool.clone()));
 
     // バックグラウンドでキャンセル期限通知を定期的にチェック
     let pool_clone = pool.clone();
@@ -9905,6 +9920,7 @@ async fn init_db(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
 
     billing_attempts::init(pool).await?;
     apple_billing::init(pool).await?;
+    share_moderation::init(pool).await?;
 
     // updated_atをDBトリガーで自動更新する
     // アプリケーション側でupdated_atのセットを忘れた場合でも、UPDATEが実行されれば

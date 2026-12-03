@@ -536,12 +536,16 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("DROP VIEW IF EXISTS users_with_billing_plan")
+        .execute(&mut *tx)
+        .await?;
     // Keep the existing Stripe/admin plan separate. Apple access expires by time
     // even during a server-notification outage.
     sqlx::query(
         "CREATE VIEW IF NOT EXISTS users_with_billing_plan AS
-         SELECT u.*, CASE WHEN u.has_apple_access THEN 'premium' ELSE u.plan END AS billing_plan,
-             (u.plan = 'premium' OR u.has_apple_subscription OR EXISTS (
+         SELECT u.*, CASE WHEN u.has_apple_access OR u.has_google_play_access THEN 'premium' ELSE u.plan END AS billing_plan,
+             (u.plan = 'premium' OR u.has_apple_subscription OR u.has_google_play_subscription OR EXISTS (
                  SELECT 1 FROM subscriptions s WHERE s.user_id = u.id AND s.provider = 'stripe'
                      AND s.status IN ('active', 'trialing', 'past_due', 'incomplete')
              )) AS subscription_in_progress
@@ -554,9 +558,18 @@ pub(super) async fn init(pool: &Db) -> Result<(), sqlx::Error> {
                  SELECT 1 FROM subscriptions s WHERE s.user_id = users.id AND s.provider = 'apple'
                      AND (s.status = 'billing_retry' OR (s.status IN ('active', 'grace_period')
                          AND (s.cancel_at_period_end = 0 OR julianday(s.current_period_end) > julianday('now'))))
-             ) AS has_apple_subscription FROM users
+             ) AS has_apple_subscription, EXISTS (
+                 SELECT 1 FROM subscriptions s WHERE s.user_id = users.id AND s.provider = 'google_play'
+                     AND s.status IN ('active', 'grace_period')
+                     AND julianday(s.current_period_end) > julianday('now')
+             ) AS has_google_play_access, EXISTS (
+                 SELECT 1 FROM subscriptions s WHERE s.user_id = users.id AND s.provider = 'google_play'
+                     AND (s.status IN ('pending', 'billing_retry')
+                         OR (s.status IN ('active', 'grace_period') AND julianday(s.current_period_end) > julianday('now')))
+             ) AS has_google_play_subscription FROM users
          ) u",
-    ).execute(pool).await?;
+    ).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 

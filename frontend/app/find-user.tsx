@@ -15,7 +15,7 @@ import { useRouter } from 'expo-router';
 import { AppHeader, AuthHeader, PublicFooter } from '@/components/GenBGTBrand';
 import { useAuth } from '@/contexts/AuthContext';
 import { useTheme, type ThemeColors } from '@/contexts/ThemeContext';
-import { getApiUrl } from '@/utils/api';
+import { authenticatedFetch, getApiUrl } from '@/utils/api';
 
 type SearchResult = {
   share_id: string;
@@ -29,17 +29,19 @@ export default function FindUserScreen() {
   const styles = getStyles(colors);
   const [userId, setUserId] = useState('');
   const [result, setResult] = useState<SearchResult | null>(null);
+  const [blocks, setBlocks] = useState<[number, string][] | null>(null);
+  const [blockMessage, setBlockMessage] = useState('');
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
   const findFromExistingShareEndpoint = async (normalized: string): Promise<SearchResult | null> => {
-    const sharedRes = await fetch(getApiUrl(`/share/${encodeURIComponent(normalized)}`));
+    const sharedRes = await authenticatedFetch(getApiUrl(`/share/${encodeURIComponent(normalized)}`));
     if (!sharedRes.ok) return null;
 
     // 新しいプロフィールAPIが未デプロイの環境でも検索自体は成功させる
     let avatarDataUrl: string | null = null;
     try {
-      const profileRes = await fetch(getApiUrl(`/share/${encodeURIComponent(normalized)}/profile`));
+      const profileRes = await authenticatedFetch(getApiUrl(`/share/${encodeURIComponent(normalized)}/profile`));
       if (profileRes.ok) {
         const profile = await profileRes.json();
         avatarDataUrl = profile.avatar_data_url ?? null;
@@ -64,7 +66,7 @@ export default function FindUserScreen() {
       setResult(null);
       let found: SearchResult | null = null;
       try {
-        const res = await fetch(getApiUrl(`/share/search-user?user_id=${encodeURIComponent(normalized)}`));
+        const res = await authenticatedFetch(getApiUrl(`/share/search-user?user_id=${encodeURIComponent(normalized)}`));
         if (res.ok) {
           const data = await res.json();
           if (data.found) found = { share_id: data.share_id, avatar_data_url: data.avatar_data_url ?? null };
@@ -84,6 +86,26 @@ export default function FindUserScreen() {
     }
   };
 
+  const loadBlocks = async () => {
+    const response = await authenticatedFetch(getApiUrl('/auth/share-blocks')).catch(() => null);
+    if (response?.ok) {
+      setBlocks(await response.json());
+      setBlockMessage('');
+    } else {
+      setBlockMessage('ブロック一覧を取得できませんでした。');
+    }
+  };
+
+  const unblock = async (id: number) => {
+    const response = await authenticatedFetch(getApiUrl(`/auth/share-blocks/${id}`), { method: 'DELETE' }).catch(() => null);
+    if (response?.ok) {
+      setBlocks((current) => current?.filter(([blockedId]) => blockedId !== id) ?? null);
+      setBlockMessage('ブロックを解除しました。');
+    } else {
+      setBlockMessage('ブロックを解除できませんでした。');
+    }
+  };
+
   return (
     <View style={styles.page}>
       {isAuthenticated ? <AppHeader active="archive" /> : <AuthHeader />}
@@ -93,6 +115,21 @@ export default function FindUserScreen() {
             <View style={styles.iconCircle}><Ionicons name="people-outline" size={30} color={colors.accent} /></View>
             <Text style={styles.title}>共有ユーザーを探す</Text>
             <Text style={styles.lead}>ユーザーIDを入力すると、共有を公開しているユーザーのスケジュールを表示できます。</Text>
+
+            {isAuthenticated && (
+              <View style={{ gap: 8, marginVertical: 12 }}>
+                <TouchableOpacity onPress={() => blocks === null ? loadBlocks() : setBlocks(null)}>
+                  <Text style={{ color: colors.accent }}>{blocks === null ? 'ブロックしたユーザーを表示' : 'ブロック一覧を閉じる'}</Text>
+                </TouchableOpacity>
+                {blocks?.length === 0 && <Text style={styles.lead}>ブロックしたユーザーはいません。</Text>}
+                {blocks?.map(([id, name]) => (
+                  <TouchableOpacity key={id} onPress={() => unblock(id)}>
+                    <Text style={{ color: colors.accent }}>@{name} のブロックを解除</Text>
+                  </TouchableOpacity>
+                ))}
+                {!!blockMessage && <Text accessibilityLiveRegion="polite" style={styles.lead}>{blockMessage}</Text>}
+              </View>
+            )}
 
             <Text style={styles.label}>ユーザーID</Text>
             <View style={styles.searchRow}>

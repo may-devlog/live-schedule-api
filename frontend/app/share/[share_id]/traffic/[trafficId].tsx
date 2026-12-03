@@ -1,8 +1,9 @@
+import { ShareModerationActions } from '../../../../components/ShareModerationActions';
 // app/share/[share_id]/traffic/[trafficId].tsx - 共有ページ用の交通詳細画面（閲覧専用）
 import { useLocalSearchParams, useRouter } from "expo-router";
 import React, { useEffect, useState } from "react";
 import { View, Text, StyleSheet, ActivityIndicator, ScrollView, RefreshControl, Platform } from "react-native";
-import { getApiUrl } from "../../../../utils/api";
+import { authenticatedFetch, getApiUrl } from "../../../../utils/api";
 import { NotionTag } from "../../../../components/notion-tag";
 import { NotionProperty, NotionPropertyBlock } from "../../../../components/notion-property";
 import { getOptionColor } from "../../../../utils/get-option-color";
@@ -33,7 +34,7 @@ export default function SharedTrafficDetailScreen() {
       try {
         setLoading(true);
         setError(null);
-        const res = await fetch(getApiUrl(`/share/${share_id}/traffic/${trafficId}`));
+        const res = await authenticatedFetch(getApiUrl(`/share/${share_id}/traffic/${trafficId}`));
         if (!res.ok) {
           if (res.status === 404) {
             throw new Error("Traffic not found");
@@ -46,7 +47,7 @@ export default function SharedTrafficDetailScreen() {
         // スケジュール情報を取得
         if (data.schedule_id) {
           try {
-            const scheduleRes = await fetch(getApiUrl(`/share/${share_id}/schedules/${data.schedule_id}`));
+            const scheduleRes = await authenticatedFetch(getApiUrl(`/share/${share_id}/schedules/${data.schedule_id}`));
             if (scheduleRes.ok) {
               const scheduleData: PublicSchedule = await scheduleRes.json();
               setSchedule(scheduleData);
@@ -227,6 +228,7 @@ export default function SharedTrafficDetailScreen() {
         )}
         </View>
         <PublicFooter />
+        <ShareModerationActions shareId={share_id} />
       </ScrollView>
       <AppTabBar active="archive" homePath={`/share/${share_id}`} archivePath={`/share/${share_id}/year/${new Date().getFullYear()}`} />
     </View>

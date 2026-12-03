@@ -9,6 +9,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
 import { ApplePurchaseNeedsSupport, appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase, type ApplePrice } from '../utils/appleBilling';
+import { googlePlayBilling, googlePlaySubscriptionsUrl, prepareGooglePlayPurchase, syncGooglePlayPurchase, type GooglePlayOffer } from '../utils/googlePlayBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -27,7 +28,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const styles = getStyles(colors, scheme);
   const [sharingEnabled, setSharingEnabled] = useState(false);
   const [travelSharingEnabled, setTravelSharingEnabled] = useState(false);
-  const [shareId, setShareId] = useState<string | null>(null);
+  const [shareId, setShareId] = useState<string | null>();
   const [sharingUrl, setSharingUrl] = useState<string | null>(null);
   const [avatarLoading, setAvatarLoading] = useState(false);
   const [dialog, setDialog] = useState<'name' | 'email' | 'shareId' | null>(null);
@@ -47,6 +48,11 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const [applePriceRevision, setApplePriceRevision] = useState(0);
   const [appleBusy, setAppleBusy] = useState(false);
   const applePurchaseInFlight = useRef(false);
+  const [googleProductId, setGoogleProductId] = useState<string | null>(null);
+  const [hasGoogleSubscription, setHasGoogleSubscription] = useState(false);
+  const [googleOffer, setGoogleOffer] = useState<GooglePlayOffer | null>(null);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const googlePurchaseInFlight = useRef(false);
   const [hasStripeSubscription, setHasStripeSubscription] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
@@ -73,6 +79,8 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     setSubscriptionInProgress(Boolean(data.subscription_in_progress));
     setHasAppleSubscription(Boolean(data.has_apple_subscription));
     setAppleProductId(data.apple_product_id ?? null);
+    setGoogleProductId(data.google_play_product_id ?? null);
+    setHasGoogleSubscription(Boolean(data.has_google_play_subscription));
     setHasStripeSubscription(Boolean(data.has_stripe_subscription));
   }, []);
 
@@ -130,6 +138,72 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       appState.remove();
     };
   }, [visible, appleProductId, applePriceRevision]);
+
+  useEffect(() => {
+    const billing = googlePlayBilling;
+    if (!visible || !billing || !googleProductId) return;
+    let active = true;
+    setGoogleOffer(null);
+    billing.offers(googleProductId).then(offers => {
+      const monthlyPlans = offers.filter(offer =>
+        offer.offerId === null && offer.pricingPhases.length === 1 &&
+        offer.pricingPhases[0].billingPeriod === 'P1M' &&
+        offer.pricingPhases[0].recurrenceMode === 1);
+      if (active && monthlyPlans.length === 1) setGoogleOffer(monthlyPlans[0]);
+    }).catch(() => {});
+    const updates = billing.addListener('onPurchaseUpdate', ({ responseCode, purchases }) => {
+      if (!googlePurchaseInFlight.current) return;
+      const purchase = purchases.find(item => item.productIds.includes(googleProductId));
+      const finish = () => {
+        googlePurchaseInFlight.current = false;
+        if (active) setGoogleBusy(false);
+      };
+      if (responseCode === 0 && purchase) {
+        syncGooglePlayPurchase(purchase).then(async ({ status }) => {
+          if (!active) return;
+          await fetchPlanStatus();
+          if (status === 'pending') Alert.alert('購入の承認待ちです');
+        }).catch((error: Error) => {
+          if (active) Alert.alert('Google Playの購入手続き', error.message);
+        }).finally(finish);
+      } else {
+        finish();
+        if (responseCode !== 1) Alert.alert('購入を確認できませんでした', '購入を復元して状態を確認してください。');
+      }
+    });
+    return () => {
+      active = false;
+      googlePurchaseInFlight.current = false;
+      setGoogleBusy(false);
+      updates.remove();
+    };
+  }, [visible, googleProductId, fetchPlanStatus]);
+
+  const runGooglePurchase = async (restore: boolean) => {
+    if (!googlePlayBilling || !googleProductId || googleBusy || googlePurchaseInFlight.current) return;
+    setGoogleBusy(true);
+    try {
+      if (restore) {
+        const purchases = (await googlePlayBilling.purchases()).filter(item => item.productIds.includes(googleProductId));
+        if (purchases.length === 0) {
+          showAlert('復元できる購入がありません');
+          return;
+        }
+        for (const purchase of purchases) await syncGooglePlayPurchase(purchase);
+        await fetchPlanStatus();
+        showAlert('Google Playの購入情報を確認しました');
+      } else if (googleOffer) {
+        googlePurchaseInFlight.current = true;
+        const { productId, accountId } = await prepareGooglePlayPurchase();
+        await googlePlayBilling.purchase(productId, googleOffer.offerToken, accountId);
+      }
+    } catch (error) {
+      googlePurchaseInFlight.current = false;
+      showAlert('Google Playの購入手続き', error instanceof Error ? error.message : undefined);
+    } finally {
+      if (!googlePurchaseInFlight.current) setGoogleBusy(false);
+    }
+  };
 
   const runApplePurchase = async (restore: boolean) => {
     if (!appleBilling || !appleProductId || applePurchaseInFlight.current) return;
@@ -296,6 +370,28 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     }
   };
 
+  const shareIdRequired = '共有化するには、アカウントメニューの「ユーザーID変更」でユーザーIDを設定してください。';
+
+  const confirmSharing = (enabled: boolean) => {
+    if (enabled && shareId === null) {
+      showAlert('ユーザーIDを設定してください', shareIdRequired);
+      return;
+    }
+    if (!enabled || Platform.OS === 'web') {
+      void toggleSharing(enabled);
+      return;
+    }
+    Alert.alert(
+      '公開共有のルール',
+      '共有を有効にすると、共有URLを知る人やユーザーIDで検索した人が共有情報を閲覧できます。嫌がらせ、差別、性的・暴力的な内容、他人の個人情報の無断公開は禁止です。違反は通報でき、運営が公開を停止する場合があります。',
+      [
+        { text: 'キャンセル', style: 'cancel' },
+        { text: '利用規約', onPress: () => { onClose(); router.push('/terms'); } },
+        { text: '同意して公開', onPress: () => { void toggleSharing(true); } },
+      ],
+    );
+  };
+
   const toggleSharing = async (enabled: boolean) => {
     const previousTravelSharingEnabled = travelSharingEnabled;
     setSharingEnabled(enabled);
@@ -306,6 +402,9 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       });
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
+        if (enabled && response.status === 400 && data.error === 'ユーザーIDが設定されていません。まずユーザーIDを設定してください') {
+          throw new Error(shareIdRequired);
+        }
         throw new Error(data.error === 'premium_required' ? '共有化はプレミアムプラン限定の機能です。無料トライアルをお試しください。' : '共有設定の更新に失敗しました');
       }
       await fetchSharing();
@@ -438,7 +537,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
               {menuItem('at-outline', 'ユーザーID変更', () => setDialog('shareId'))}
               {menuItem('notifications-outline', '通知設定', () => { onClose(); router.push('/settings/notifications'); })}
               {menuItem('color-palette-outline', '外観', () => { onClose(); router.push('/settings/appearance'); })}
-              {(Platform.OS === 'web' || Platform.OS === 'ios') && isPaidEffective && (
+              {isPaidEffective && (
                 <>
                   <View style={[styles.menuItem, styles.shareMenuItem]}>
                     <View style={styles.iconBox}><Ionicons name="share-social-outline" size={19} color={colors.accentDark} /></View>
@@ -457,7 +556,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                       </View>
                     </View>
                     <View style={styles.shareToggles}>
-                      <Switch value={sharingEnabled} onValueChange={toggleSharing} trackColor={{ false: colors.border, true: colors.accent }} thumbColor={sharingEnabled ? colors.accentContrastText : '#FFFFFF'} />
+                      <Switch value={sharingEnabled} onValueChange={confirmSharing} trackColor={{ false: colors.border, true: colors.accent }} thumbColor={sharingEnabled ? colors.accentContrastText : '#FFFFFF'} />
                       <Switch
                         value={sharingEnabled && travelSharingEnabled}
                         onValueChange={toggleTravelSharing}
@@ -507,6 +606,24 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                 {renderPremiumOffer('¥400', startCheckout, checkoutLoading)}
               </View>
             ))}
+            {googlePlayBilling && googleProductId && (
+              <View style={styles.trialCard}>
+                <Text style={styles.trialTitle}>GenBGT プレミアム</Text>
+                {plan !== 'premium' && !subscriptionInProgress && (googleOffer
+                  ? renderPremiumOffer(googleOffer.pricingPhases[0].formattedPrice, () => runGooglePurchase(false), googleBusy)
+                  : <Text style={styles.trialDescription}>Google Playから月額料金を取得できません。</Text>)}
+                <TouchableOpacity style={styles.manageBillingButton} onPress={() => runGooglePurchase(true)} disabled={googleBusy}>
+                  <Text style={styles.manageBillingButtonText}>Google Playの購入を復元</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {hasGoogleSubscription && (
+              <TouchableOpacity style={styles.manageBillingButton} onPress={() => {
+                Linking.openURL(googlePlaySubscriptionsUrl).catch(() => showAlert('Google Playの定期購入を開けませんでした'));
+              }}>
+                <Text style={styles.manageBillingButtonText}>Google Playの定期購入を管理する</Text>
+              </TouchableOpacity>
+            )}
             {appleBilling && appleProductId && (
               <View style={styles.trialCard}>
                 <Text style={styles.trialTitle}>{plan === 'premium' ? 'プレミアムプランをご利用中です' : 'GenBGT プレミアム'}</Text>

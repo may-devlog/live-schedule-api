@@ -1,8 +1,9 @@
+import { ShareModerationActions } from '../../../../components/ShareModerationActions';
 // app/share/[share_id]/stay/[stayId].tsx - 共有ページ用の宿泊詳細画面（閲覧専用）
 import { useLocalSearchParams, useRouter } from "expo-router";
 import React, { useEffect, useState } from "react";
 import { View, Text, StyleSheet, ActivityIndicator, ScrollView, RefreshControl, Platform } from "react-native";
-import { getApiUrl } from "../../../../utils/api";
+import { authenticatedFetch, getApiUrl } from "../../../../utils/api";
 import { NotionProperty, NotionPropertyBlock } from "../../../../components/notion-property";
 import { NotionTag } from "../../../../components/notion-tag";
 import { PublicFooter, PublicHeader } from "../../../../components/GenBGTBrand";
@@ -35,7 +36,7 @@ export default function SharedStayDetailScreen() {
     try {
       setLoading(true);
       setError(null);
-      const res = await fetch(getApiUrl(`/share/${share_id}/stay/${stayId}`));
+      const res = await authenticatedFetch(getApiUrl(`/share/${share_id}/stay/${stayId}`));
       if (!res.ok) {
         if (res.status === 404) {
           throw new Error("Stay not found");
@@ -48,7 +49,7 @@ export default function SharedStayDetailScreen() {
       // スケジュール情報を取得
       if (data.schedule_id) {
         try {
-          const scheduleRes = await fetch(getApiUrl(`/share/${share_id}/schedules/${data.schedule_id}`));
+          const scheduleRes = await authenticatedFetch(getApiUrl(`/share/${share_id}/schedules/${data.schedule_id}`));
           if (scheduleRes.ok) {
             const scheduleData: PublicSchedule = await scheduleRes.json();
             setSchedule(scheduleData);
@@ -240,6 +241,7 @@ export default function SharedStayDetailScreen() {
         )}
         </View>
         <PublicFooter />
+        <ShareModerationActions shareId={share_id} />
       </ScrollView>
       <AppTabBar active="archive" homePath={`/share/${share_id}`} archivePath={`/share/${share_id}/year/${new Date().getFullYear()}`} />
     </View>
