@@ -568,7 +568,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
             <View><Text style={styles.eyebrow}>ACCOUNT</Text><Text style={styles.title}>アカウントメニュー</Text></View>
             <TouchableOpacity style={styles.closeButton} onPress={onClose}><Ionicons name="close" size={23} color={colors.ink} /></TouchableOpacity>
           </View>
-          <ScrollView showsVerticalScrollIndicator={false}>
+          <ScrollView style={styles.menuScroll} contentContainerStyle={{ paddingBottom: insets.bottom }}>
             <View style={styles.profileCard}>
               <View style={styles.avatar}>{avatarDataUrl ? <Image source={{ uri: avatarDataUrl }} style={styles.avatarImage} /> : <Ionicons name="person-outline" size={31} color={colors.accent} />}</View>
               <View style={styles.profileCopy}><Text style={styles.profileName}>{displayName || shareId || email?.split('@')[0] || 'ユーザー'}</Text><Text style={styles.email}>{email}</Text></View>
@@ -732,6 +732,7 @@ const getStyles = (colors: ThemeColors, scheme: SchemeKey) => StyleSheet.create(
   overlay: { flex: 1, backgroundColor: 'rgba(32,27,44,0.48)', alignItems: 'flex-end' },
   panel: { width: '100%', maxWidth: 440, height: '100%', backgroundColor: colors.surface, paddingHorizontal: 26, paddingTop: 28, paddingBottom: 24, shadowColor: '#1C1133', shadowOpacity: 0.2, shadowRadius: 28 },
   panelHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingBottom: 22 },
+  menuScroll: { flex: 1, minHeight: 0 },
   eyebrow: { color: colors.accent, fontWeight: '800', fontSize: 11, letterSpacing: 1.5, marginBottom: 4 }, title: { color: colors.ink, fontSize: 24, fontWeight: '800' },
   closeButton: { width: 40, height: 40, borderRadius: 20, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center' },
   profileCard: { backgroundColor: colors.accentSoft, borderRadius: 14, padding: 16, flexDirection: 'row', alignItems: 'center', gap: 12 },
