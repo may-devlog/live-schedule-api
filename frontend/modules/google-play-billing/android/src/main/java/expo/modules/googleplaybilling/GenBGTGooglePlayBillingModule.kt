@@ -25,6 +25,8 @@ import kotlinx.coroutines.withContext
 
 class GenBGTGooglePlayBillingModule : Module() {
   companion object {
+    private const val LAUNCH_UNCERTAIN = "launch_uncertain"
+    private val processIdFormat = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
     // Shared by module instances in this process, but changes after process death.
     private val processId = UUID.randomUUID().toString()
   }
@@ -70,7 +72,11 @@ class GenBGTGooglePlayBillingModule : Module() {
     AsyncFunction("unlaunchedPurchasesAfterRestart") { email: String ->
       val prefix = recoveryKey(email, "")
       purchaseRecovery().all.mapNotNull { (key, value) ->
-        key.takeIf { it.startsWith(prefix) && value != processId }?.removePrefix(prefix)
+        // Only a process ID identifies a purchase known to be unlaunched.
+        key.takeIf {
+          it.startsWith(prefix) &&
+            value is String && processIdFormat.matches(value) && value != processId
+        }?.removePrefix(prefix)
       }
     }
 
@@ -97,7 +103,7 @@ class GenBGTGooglePlayBillingModule : Module() {
           ?: throw CodedException("There is no foreground activity")
         val billing = connectedClient()
         // Keep a reference for support if the process dies at the Play handoff.
-        check(purchaseRecovery().edit().putString(recoveryKey(email, attemptId), "launch_uncertain").commit()) {
+        check(purchaseRecovery().edit().putString(recoveryKey(email, attemptId), LAUNCH_UNCERTAIN).commit()) {
           "Could not update the Google Play purchase attempt"
         }
         requireSuccess(billing.launchBillingFlow(activity, params))
