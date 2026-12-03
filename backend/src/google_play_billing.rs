@@ -1,5 +1,5 @@
 use super::{
-    billing_attempts::{database_error, error},
+    billing_attempts::{self, database_error, error},
     AuthenticatedUser, ErrorResponse,
 };
 use axum::{extract::Extension, http::StatusCode, Json};
@@ -77,24 +77,70 @@ pub(super) fn product_id(user_id: i64) -> Option<&'static str> {
         .map(|config| config.product.as_str())
 }
 
+#[derive(Deserialize)]
+pub(super) struct Prepare {
+    reserved: bool,
+}
+
 pub(super) async fn prepare(
     user: AuthenticatedUser,
     Extension(pool): Extension<Db>,
+    Json(payload): Json<Prepare>,
 ) -> Result<Json<Value>, ApiError> {
-    let user_id = user.user_id as i64;
+    let user_id = i64::from(user.user_id);
     let config = Config::get()?;
     if !config.allows_purchase(user_id) {
         return Err(error(StatusCode::FORBIDDEN, "google_play_test_only"));
     }
-    let blocked: bool = sqlx::query_scalar(
-        "SELECT subscription_in_progress OR EXISTS(SELECT 1 FROM billing_attempts WHERE user_id = ?) FROM users_with_billing_plan WHERE id = ?",
-    ).bind(user_id).bind(user_id).fetch_one(&pool).await.map_err(database_error)?;
-    if blocked {
-        return Err(error(StatusCode::CONFLICT, "subscription_in_progress"));
+    if !payload.reserved {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "google_play_update_required",
+        ));
     }
-    Ok(Json(
-        json!({"productId": config.product, "accountId": config.account_id(user_id)}),
-    ))
+    let attempt = billing_attempts::attempt_id();
+    let attempt_id =
+        billing_attempts::acquire(&pool, user_id, "google_play", &attempt, None).await?;
+    Ok(Json(json!({
+        "productId": config.product,
+        "accountId": config.account_id(user_id),
+        "attemptId": attempt_id,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Attempt {
+    attempt_id: String,
+}
+
+pub(super) async fn start(
+    user: AuthenticatedUser,
+    Extension(pool): Extension<Db>,
+    Json(payload): Json<Attempt>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = i64::from(user.user_id);
+    if !Config::get()?.allows_purchase(user_id) {
+        return Err(error(StatusCode::FORBIDDEN, "google_play_test_only"));
+    }
+    billing_attempts::start_google_play(&pool, user_id, &payload.attempt_id).await?;
+    Ok(Json(json!({})))
+}
+
+pub(super) async fn cancel(
+    user: AuthenticatedUser,
+    Extension(pool): Extension<Db>,
+    Json(payload): Json<Attempt>,
+) -> Result<Json<Value>, ApiError> {
+    billing_attempts::release_attempt(
+        &pool,
+        i64::from(user.user_id),
+        "google_play",
+        &payload.attempt_id,
+    )
+    .await
+    .map_err(database_error)?;
+    Ok(Json(json!({})))
 }
 
 #[derive(Deserialize)]
@@ -225,6 +271,7 @@ async fn verify_and_save(
     let renews = line["autoRenewingPlan"]["autoRenewEnabled"]
         .as_bool()
         .unwrap_or(false);
+    let mut tx = pool.begin().await.map_err(database_error)?;
     let result = sqlx::query(
         "INSERT INTO subscriptions (user_id, provider, provider_subscription_id, status,
              current_period_end, cancel_at_period_end, created_at, updated_at)
@@ -234,7 +281,25 @@ async fn verify_and_save(
              cancel_at_period_end = excluded.cancel_at_period_end, updated_at = excluded.updated_at
          WHERE subscriptions.user_id = excluded.user_id AND subscriptions.updated_at <= excluded.updated_at",
     ).bind(token).bind(status).bind(expiry.map(|time| time.to_rfc3339())).bind(!renews)
-        .bind(&checked_at).bind(&checked_at).bind(user_id).execute(pool).await.map_err(database_error)?;
+        .bind(&checked_at).bind(&checked_at).bind(user_id).execute(&mut *tx).await.map_err(database_error)?;
+    if result.rows_affected() > 0 {
+        if let Some(attempt) =
+            data["externalAccountIdentifiers"]["obfuscatedExternalProfileId"].as_str()
+        {
+            // Pending purchases remain exclusive through subscriptions.status.
+            sqlx::query(
+                "DELETE FROM billing_attempts
+                 WHERE user_id = ? AND provider = 'google_play' AND attempt_id = ?
+                     AND expires_at IS NULL",
+            )
+            .bind(user_id)
+            .bind(attempt)
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
+        }
+    }
+    tx.commit().await.map_err(database_error)?;
     if result.rows_affected() == 0 {
         let latest: Option<String> = sqlx::query_scalar(
             "SELECT status FROM subscriptions
@@ -290,9 +355,13 @@ pub(super) async fn sync(
     if purchase.purchase_token.is_empty() || purchase.purchase_token.len() > 4096 {
         return Err(error(StatusCode::BAD_REQUEST, "google_play_invalid_token"));
     }
-    let status =
-        verify_and_save(&pool, user_id, &purchase.purchase_token, !config.purchases_enabled)
-            .await?;
+    let status = verify_and_save(
+        &pool,
+        user_id,
+        &purchase.purchase_token,
+        !config.purchases_enabled,
+    )
+    .await?;
     Ok(Json(json!({"status": status})))
 }
 

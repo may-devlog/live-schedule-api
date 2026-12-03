@@ -8764,6 +8764,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/billing/create-portal-session", post(create_portal_session))
         .route("/billing/webhook", post(stripe_webhook))
         .route("/billing/google-play/prepare", post(google_play_billing::prepare))
+        .route("/billing/google-play/start", post(google_play_billing::start))
+        .route("/billing/google-play/cancel", post(google_play_billing::cancel))
         .route("/billing/google-play/sync", post(google_play_billing::sync))
         .route("/billing/apple/prepare", post(apple_billing::prepare))
         .route("/billing/apple/start", post(apple_billing::start))

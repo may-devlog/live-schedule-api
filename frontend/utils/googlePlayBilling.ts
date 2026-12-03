@@ -13,12 +13,13 @@ export type GooglePlayPurchase = {
   purchaseToken: string;
   productIds: string[];
   purchaseState: number;
+  attemptId?: string;
 };
 
 export const googlePlayBilling = Platform.OS === 'android'
   ? requireOptionalNativeModule<{
       offers(productId: string): Promise<GooglePlayOffer[]>;
-      purchase(productId: string, offerToken: string, accountId: string): Promise<void>;
+      purchase(productId: string, offerToken: string, accountId: string, attemptId: string): Promise<void>;
       purchases(): Promise<GooglePlayPurchase[]>;
       addListener(event: 'onPurchaseUpdate', listener: (update: {
         responseCode: number;
@@ -41,7 +42,15 @@ async function billingRequest<T>(path: string, body: object): Promise<T> {
 }
 
 export function prepareGooglePlayPurchase() {
-  return billingRequest<{ productId: string; accountId: string }>('/billing/google-play/prepare', {});
+  return billingRequest<{ productId: string; accountId: string; attemptId: string }>('/billing/google-play/prepare', { reserved: true });
+}
+
+export function startGooglePlayPurchase(attemptId: string) {
+  return billingRequest('/billing/google-play/start', { attemptId });
+}
+
+export function cancelGooglePlayPurchase(attemptId: string) {
+  return billingRequest('/billing/google-play/cancel', { attemptId });
 }
 
 export function syncGooglePlayPurchase(purchase: GooglePlayPurchase) {

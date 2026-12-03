@@ -9,7 +9,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
 import { ApplePurchaseNeedsSupport, appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase, type ApplePrice } from '../utils/appleBilling';
-import { googlePlayBilling, googlePlaySubscriptionsUrl, prepareGooglePlayPurchase, syncGooglePlayPurchase, type GooglePlayOffer } from '../utils/googlePlayBilling';
+import { cancelGooglePlayPurchase, googlePlayBilling, startGooglePlayPurchase, googlePlaySubscriptionsUrl, prepareGooglePlayPurchase, syncGooglePlayPurchase, type GooglePlayOffer } from '../utils/googlePlayBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -53,6 +53,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const [googleOffer, setGoogleOffer] = useState<GooglePlayOffer | null>(null);
   const [googleBusy, setGoogleBusy] = useState(false);
   const googlePurchaseInFlight = useRef(false);
+  const googlePurchaseAttempt = useRef<string | null>(null);
   const [hasStripeSubscription, setHasStripeSubscription] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
@@ -151,11 +152,22 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         offer.pricingPhases[0].recurrenceMode === 1);
       if (active && monthlyPlans.length === 1) setGoogleOffer(monthlyPlans[0]);
     }).catch(() => {});
+    return () => { active = false; };
+  }, [visible, googleProductId]);
+
+  useEffect(() => {
+    const billing = googlePlayBilling;
+    if (!billing || !googleProductId) return;
+    let active = true;
     const updates = billing.addListener('onPurchaseUpdate', ({ responseCode, purchases }) => {
-      if (!googlePurchaseInFlight.current) return;
-      const purchase = purchases.find(item => item.productIds.includes(googleProductId));
+      const attemptId = googlePurchaseAttempt.current;
+      if (!googlePurchaseInFlight.current || !attemptId) return;
+      const purchase = purchases.find(item =>
+        item.attemptId === attemptId && item.productIds.includes(googleProductId));
+      if (responseCode === 0 && purchases.length > 0 && !purchase) return;
       const finish = () => {
         googlePurchaseInFlight.current = false;
+        googlePurchaseAttempt.current = null;
         if (active) setGoogleBusy(false);
       };
       if (responseCode === 0 && purchase) {
@@ -166,18 +178,25 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         }).catch((error: Error) => {
           if (active) Alert.alert('Google Playの購入手続き', error.message);
         }).finally(finish);
+      } else if (responseCode === 1) {
+        cancelGooglePlayPurchase(attemptId)
+          .catch(() => {
+            if (active) Alert.alert('購入のキャンセルを確認できませんでした', '時間をおいて再度お試しください。');
+          })
+          .finally(finish);
       } else {
         finish();
-        if (responseCode !== 1) Alert.alert('購入を確認できませんでした', '購入を復元して状態を確認してください。');
+        Alert.alert('購入を確認できませんでした', '購入を復元して状態を確認してください。');
       }
     });
     return () => {
       active = false;
       googlePurchaseInFlight.current = false;
+      googlePurchaseAttempt.current = null;
       setGoogleBusy(false);
       updates.remove();
     };
-  }, [visible, googleProductId, fetchPlanStatus]);
+  }, [googleProductId, fetchPlanStatus]);
 
   const runGooglePurchase = async (restore: boolean) => {
     if (!googlePlayBilling || !googleProductId || googleBusy || googlePurchaseInFlight.current) return;
@@ -194,11 +213,20 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         showAlert('Google Playの購入情報を確認しました');
       } else if (googleOffer) {
         googlePurchaseInFlight.current = true;
-        const { productId, accountId } = await prepareGooglePlayPurchase();
-        await googlePlayBilling.purchase(productId, googleOffer.offerToken, accountId);
+        const { productId, accountId, attemptId } = await prepareGooglePlayPurchase();
+        try {
+          await startGooglePlayPurchase(attemptId);
+          googlePurchaseAttempt.current = attemptId;
+          await googlePlayBilling.purchase(productId, googleOffer.offerToken, accountId, attemptId);
+        } catch (error) {
+          // No billing UI was opened when start or the native launch rejects.
+          await cancelGooglePlayPurchase(attemptId).catch(() => {});
+          throw error;
+        }
       }
     } catch (error) {
       googlePurchaseInFlight.current = false;
+      googlePurchaseAttempt.current = null;
       showAlert('Google Playの購入手続き', error instanceof Error ? error.message : undefined);
     } finally {
       if (!googlePurchaseInFlight.current) setGoogleBusy(false);

@@ -48,7 +48,7 @@ class GenBGTGooglePlayBillingModule : Module() {
       }
     }
 
-    AsyncFunction("purchase") Coroutine { productId: String, offerToken: String, accountId: String ->
+    AsyncFunction("purchase") Coroutine { productId: String, offerToken: String, accountId: String, attemptId: String ->
       val product = subscription(productId)
       if (product.subscriptionOfferDetails.orEmpty().none { it.offerToken == offerToken }) {
         throw CodedException("The selected subscription offer is unavailable")
@@ -60,6 +60,7 @@ class GenBGTGooglePlayBillingModule : Module() {
       val params = BillingFlowParams.newBuilder()
         .setProductDetailsParamsList(listOf(item))
         .setObfuscatedAccountId(accountId)
+        .setObfuscatedProfileId(attemptId)
         .build()
       withContext(Dispatchers.Main) {
         val activity = appContext.currentActivity
@@ -147,6 +148,7 @@ class GenBGTGooglePlayBillingModule : Module() {
   private fun serializePurchase(purchase: Purchase): Map<String, Any> = mapOf(
     "purchaseToken" to purchase.purchaseToken,
     "productIds" to purchase.products,
-    "purchaseState" to purchase.purchaseState
+    "purchaseState" to purchase.purchaseState,
+    "attemptId" to purchase.accountIdentifiers?.obfuscatedProfileId.orEmpty()
   )
 }
