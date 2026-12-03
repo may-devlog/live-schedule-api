@@ -3173,8 +3173,12 @@ async fn get_plan_status(
     user: AuthenticatedUser,
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let row: Option<(String, Option<String>, i32, Option<String>, bool, bool, bool)> = sqlx::query_as(
-        "SELECT billing_plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress, has_google_play_subscription FROM users_with_billing_plan WHERE id = ?"
+    let row: Option<(String, Option<String>, i32, Option<String>, bool, bool, bool, Option<String>)> = sqlx::query_as(
+        "SELECT billing_plan, premium_started_at, trial_used, trial_started_at,
+                 has_apple_subscription, subscription_in_progress, has_google_play_subscription,
+                 (SELECT substr(attempt_id, -12) FROM billing_attempts
+                  WHERE user_id = u.id AND provider = 'google_play' AND expires_at IS NULL)
+         FROM users_with_billing_plan u WHERE id = ?"
     )
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
@@ -3189,7 +3193,7 @@ async fn get_plan_status(
         )
     })?;
 
-    let Some((plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress, has_google_play_subscription)) = row else {
+    let Some((plan, premium_started_at, trial_used, trial_started_at, has_apple_subscription, subscription_in_progress, has_google_play_subscription, google_play_unresolved_attempt)) = row else {
         return Err((
             StatusCode::NOT_FOUND,
             Json(ErrorResponse {
@@ -3219,6 +3223,7 @@ async fn get_plan_status(
         "has_stripe_subscription": has_stripe_subscription,
         "has_apple_subscription": has_apple_subscription,
         "has_google_play_subscription": has_google_play_subscription,
+        "google_play_unresolved_attempt": google_play_unresolved_attempt,
         "subscription_in_progress": subscription_in_progress,
         "apple_product_id": apple_billing::product_id(),
         "google_play_product_id": google_play_billing::product_id(user.user_id as i64)

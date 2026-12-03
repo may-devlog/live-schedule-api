@@ -96,8 +96,8 @@ class GenBGTGooglePlayBillingModule : Module() {
         val activity = appContext.currentActivity
           ?: throw CodedException("There is no foreground activity")
         val billing = connectedClient()
-        // Once Play might have opened, an absent purchase is not proof of cancellation.
-        check(purchaseRecovery().edit().remove(recoveryKey(email, attemptId)).commit()) {
+        // Keep a reference for support if the process dies at the Play handoff.
+        check(purchaseRecovery().edit().putString(recoveryKey(email, attemptId), "launch_uncertain").commit()) {
           "Could not update the Google Play purchase attempt"
         }
         requireSuccess(billing.launchBillingFlow(activity, params))

@@ -53,6 +53,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const [googleOffer, setGoogleOffer] = useState<GooglePlayOffer | null>(null);
   const [googleBusy, setGoogleBusy] = useState(false);
   const googlePurchaseInFlight = useRef(false);
+  const [googleUnresolvedAttempt, setGoogleUnresolvedAttempt] = useState<string | null>(null);
   const googlePurchaseAttempt = useRef<string | null>(null);
   const [hasStripeSubscription, setHasStripeSubscription] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
@@ -81,6 +82,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     setHasAppleSubscription(Boolean(data.has_apple_subscription));
     setAppleProductId(data.apple_product_id ?? null);
     setGoogleProductId(data.google_play_product_id ?? null);
+    setGoogleUnresolvedAttempt(data.google_play_unresolved_attempt ?? null);
     setHasGoogleSubscription(Boolean(data.has_google_play_subscription));
     setHasStripeSubscription(Boolean(data.has_stripe_subscription));
   }, []);
@@ -172,6 +174,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       };
       if (responseCode === 0 && purchase) {
         syncGooglePlayPurchase(purchase).then(async ({ status }) => {
+          if (email) await billing.forgetUnlaunchedPurchase(email, attemptId);
           if (!active) return;
           await fetchPlanStatus();
           if (status === 'pending') Alert.alert('購入の承認待ちです');
@@ -180,12 +183,17 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         }).finally(finish);
       } else if (responseCode === 1) {
         cancelGooglePlayPurchase(attemptId)
+          .then(async () => {
+            if (email) await billing.forgetUnlaunchedPurchase(email, attemptId);
+            if (active) await fetchPlanStatus();
+          })
           .catch(() => {
             if (active) Alert.alert('購入のキャンセルを確認できませんでした', '時間をおいて再度お試しください。');
           })
           .finally(finish);
       } else {
         finish();
+        void fetchPlanStatus().catch(() => {});
         Alert.alert('購入を確認できませんでした', '購入を復元して状態を確認してください。');
       }
     });
@@ -196,7 +204,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       setGoogleBusy(false);
       updates.remove();
     };
-  }, [googleProductId, fetchPlanStatus]);
+  }, [email, googleProductId, fetchPlanStatus]);
 
   const runGooglePurchase = async (restore: boolean) => {
     if (!googlePlayBilling || !googleProductId || googleBusy || googlePurchaseInFlight.current) return;
@@ -205,10 +213,14 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       if (restore) {
         const purchases = (await googlePlayBilling.purchases()).filter(item => item.productIds.includes(googleProductId));
         if (purchases.length === 0) {
-          showAlert('復元できる購入がありません');
+          await fetchPlanStatus();
+          showAlert('復元できる購入がありません', '購入状況を確認できない場合は、アカウントメニューから運営に確認を依頼してください。');
           return;
         }
-        for (const purchase of purchases) await syncGooglePlayPurchase(purchase);
+        for (const purchase of purchases) {
+          await syncGooglePlayPurchase(purchase);
+          if (email && purchase.attemptId) await googlePlayBilling.forgetUnlaunchedPurchase(email, purchase.attemptId);
+        }
         await fetchPlanStatus();
         showAlert('Google Playの購入情報を確認しました');
       } else if (googleOffer && email) {
@@ -230,6 +242,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     } catch (error) {
       googlePurchaseInFlight.current = false;
       googlePurchaseAttempt.current = null;
+      void fetchPlanStatus().catch(() => {});
       showAlert('Google Playの購入手続き', error instanceof Error ? error.message : undefined);
     } finally {
       if (!googlePurchaseInFlight.current) setGoogleBusy(false);
@@ -640,11 +653,22 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
             {googlePlayBilling && googleProductId && (
               <View style={styles.trialCard}>
                 <Text style={styles.trialTitle}>GenBGT プレミアム</Text>
-                {plan !== 'premium' && !subscriptionInProgress && (googleOffer
+                {plan !== 'premium' && !subscriptionInProgress && !googleUnresolvedAttempt && (googleOffer
                   ? renderPremiumOffer(googleOffer.pricingPhases[0].formattedPrice, () => runGooglePurchase(false), googleBusy)
                   : <Text style={styles.trialDescription}>Google Playから月額料金を取得できません。</Text>)}
                 <TouchableOpacity style={styles.manageBillingButton} onPress={() => runGooglePurchase(true)} disabled={googleBusy}>
                   <Text style={styles.manageBillingButtonText}>Google Playの購入を復元</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {googleUnresolvedAttempt && !googleBusy && (
+              <View style={styles.trialCard}>
+                <Text style={styles.trialDescription}>Google Playの購入状況を確認できません。購入を復元しても解消しない場合は、運営に確認を依頼してください。</Text>
+                <TouchableOpacity style={styles.manageBillingButton} onPress={() => {
+                  onClose();
+                  router.push({ pathname: '/contact', params: { googlePlayAttempt: googleUnresolvedAttempt } });
+                }}>
+                  <Text style={styles.manageBillingButtonText}>購入状況の確認を依頼する</Text>
                 </TouchableOpacity>
               </View>
             )}

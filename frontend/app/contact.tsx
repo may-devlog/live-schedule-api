@@ -1,18 +1,24 @@
 import React, { useState } from 'react';
 import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useAuth } from '@/contexts/AuthContext';
 import { PublicFooter, PublicHeader } from '@/components/GenBGTBrand';
 import { useTheme, type ThemeColors } from '@/contexts/ThemeContext';
 import { API_BASE } from '@/constants/api';
 
 export default function ContactScreen() {
   const router = useRouter();
+  const { email: accountEmail } = useAuth();
+  const { googlePlayAttempt } = useLocalSearchParams<{ googlePlayAttempt?: string }>();
+  const purchaseReference = typeof googlePlayAttempt === 'string'
+    && /^[a-f0-9]{12}$/.test(googlePlayAttempt)
+    ? googlePlayAttempt : null;
   const { colors } = useTheme();
   const styles = getStyles(colors);
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
-  const [subject, setSubject] = useState('');
-  const [message, setMessage] = useState('');
+  const [email, setEmail] = useState(purchaseReference ? accountEmail ?? '' : '');
+  const [subject, setSubject] = useState(purchaseReference ? 'Google Playの購入状況の確認依頼' : '');
+  const [message, setMessage] = useState(purchaseReference ? 'Google Playの購入状況を確認してください。' : '');
   const [website, setWebsite] = useState(''); // ハニーポット: 人間には見せず、埋まっていればボットとみなす
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -37,7 +43,7 @@ export default function ContactScreen() {
           name: name.trim(),
           email: normalizedEmail,
           subject: subject.trim(),
-          message: normalizedMessage,
+          message: purchaseReference ? `購入予約番号: ${purchaseReference}\n\n${normalizedMessage}` : normalizedMessage,
           website,
         }),
       });

@@ -39,13 +39,13 @@ function RootLayoutNav() {
       if (recovering) return;
       recovering = true;
       try {
+        if (active) await restorePurchases().catch(() => {});
         const attempts = await billing.unlaunchedPurchasesAfterRestart(email);
         for (const attempt of attempts) {
           if (!active) return;
           await cancelGooglePlayPurchase(attempt);
           await billing.forgetUnlaunchedPurchase(email, attempt);
         }
-        if (active) await restorePurchases();
       } finally {
         recovering = false;
       }
@@ -59,7 +59,10 @@ function RootLayoutNav() {
       if (!active) return;
       await Promise.allSettled(purchases.filter(purchase =>
         purchase.productIds.includes(productId)
-      ).map(syncGooglePlayPurchase));
+      ).map(async purchase => {
+        await syncGooglePlayPurchase(purchase);
+        if (purchase.attemptId) await billing.forgetUnlaunchedPurchase(email, purchase.attemptId);
+      }));
     };
     const appState = AppState.addEventListener('change', state => {
       if (state === 'active') recoverPurchases().catch(() => {});
