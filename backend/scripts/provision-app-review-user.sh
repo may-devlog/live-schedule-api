@@ -8,9 +8,11 @@
 #   Google Play : REVIEW_USER_ID=-2 REVIEW_EMAIL=play-review@genbgt.com REVIEW_SHARE_ID=play-review
 #
 # 同じIDとメールアドレスのユーザーが既にある場合はパスワードとプランを更新する。
+# 作成・更新のたびに users.sessions_revoked_before を現在時刻にし、
+# 以前に発行されたトークン（同じIDで作り直す前のセッションを含む）を失効させる。
 # パスワードはbcryptハッシュにしてから送るため、平文はサーバーやSSMの履歴に残らない。
-# サンプル予定がない場合は、APIから非公開のサンプル予定・交通・宿泊を作成し、
-# renumber-review-data.sh で予定・交通・宿泊のIDも負の値へ振り直す。
+# サンプル予定・交通・宿泊は不足しているものだけをAPIから作成するため、途中で失敗しても再実行で補える。
+# 最後に renumber-review-data.sh で予定・交通・宿泊のIDを負の値へ振り直す（再実行しても安全）。
 
 set -euo pipefail
 
@@ -62,6 +64,10 @@ with sqlite3.connect(backup) as dst:
     con.backup(dst)
 print("BACKUP_FILE=" + backup)
 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+revoked_before = int(time.time())
+# バックエンドの起動時マイグレーションと同じ列。未デプロイの環境でも作成できるよう、なければ追加する
+if "sessions_revoked_before" not in [r[1] for r in con.execute("PRAGMA table_info(users)")]:
+    con.execute("ALTER TABLE users ADD COLUMN sessions_revoked_before INTEGER")
 with con:
     con.execute("BEGIN IMMEDIATE")
     by_id = con.execute("SELECT email FROM users WHERE id = ?", (cfg["id"],)).fetchone()
@@ -77,18 +83,19 @@ with con:
     if by_id:
         con.execute(
             "UPDATE users SET password_hash=?, email_verified=1, share_id=?, display_name=?, sharing_enabled=0, plan=?, "
-            "premium_started_at=CASE WHEN ?='premium' THEN COALESCE(premium_started_at, ?) ELSE NULL END, updated_at=? WHERE id=?",
-            (cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], cfg["plan"], now, now, cfg["id"]),
+            "premium_started_at=CASE WHEN ?='premium' THEN COALESCE(premium_started_at, ?) ELSE NULL END, "
+            "sessions_revoked_before=?, updated_at=? WHERE id=?",
+            (cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], cfg["plan"], now, revoked_before, now, cfg["id"]),
         )
         print("UPDATED")
     else:
         con.execute(
-            "INSERT INTO users (id, email, password_hash, email_verified, share_id, display_name, sharing_enabled, plan, premium_started_at, created_at, updated_at) "
-            "VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?)",
-            (cfg["id"], cfg["email"], cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], premium_started_at, now, now),
+            "INSERT INTO users (id, email, password_hash, email_verified, share_id, display_name, sharing_enabled, plan, premium_started_at, sessions_revoked_before, created_at, updated_at) "
+            "VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?)",
+            (cfg["id"], cfg["email"], cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], premium_started_at, revoked_before, now, now),
         )
         print("CREATED")
-for row in con.execute("SELECT id, email, email_verified, share_id, display_name, sharing_enabled, plan FROM users WHERE id = ?", (cfg["id"],)):
+for row in con.execute("SELECT id, email, email_verified, share_id, display_name, sharing_enabled, plan, sessions_revoked_before FROM users WHERE id = ?", (cfg["id"],)):
     print(*row, sep="\t")
 REMOTE
 EOF
@@ -111,11 +118,16 @@ aws ssm wait command-executed \
   --command-id "$COMMAND_ID" \
   --instance-id "$INSTANCE_ID" || true
 
-aws ssm get-command-invocation \
+RESULT=$(aws ssm get-command-invocation \
   --region "$AWS_REGION" \
   --command-id "$COMMAND_ID" \
   --instance-id "$INSTANCE_ID" \
-  --query '{Status:Status,StandardOutput:StandardOutputContent,StandardError:StandardErrorContent}'
+  --query '{Status:Status,StandardOutput:StandardOutputContent,StandardError:StandardErrorContent}')
+echo "$RESULT"
+if [[ "$(jq -r .Status <<<"$RESULT")" != "Success" ]]; then
+  echo "審査用ユーザーの作成に失敗しました" >&2
+  exit 1
+fi
 
 LOGIN_RESPONSE=$(curl -sS -w '\n%{http_code}' \
   -H 'Content-Type: application/json' \
@@ -129,15 +141,28 @@ if [[ "$LOGIN_STATUS" != "200" || -z "$TOKEN" ]]; then
   exit 1
 fi
 
+# パスワードはサーバーで更新済みのため、以降のサンプル作成が失敗しても失わないよう先に記録する
+if [[ -n "$CREDENTIALS_FILE" ]]; then
+  umask 077
+  printf '%s\t%s\t%s\n' "$REVIEW_USER_ID" "$REVIEW_EMAIL" "$REVIEW_PASSWORD" >>"$CREDENTIALS_FILE"
+  echo "認証情報を $CREDENTIALS_FILE に追記しました"
+else
+  printf 'REVIEW_EMAIL=%s\n' "$REVIEW_EMAIL"
+  printf 'REVIEW_PASSWORD=%s\n' "$REVIEW_PASSWORD"
+fi
+printf 'LOGIN_HTTP_STATUS=%s\n' "$LOGIN_STATUS"
+
 api() {
   local method=$1 path=$2 body=${3:-}
   curl -fsS -X "$method" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
     ${body:+-d "$body"} "$API_BASE$path"
 }
 
-if [[ "$(api GET /schedules | jq 'length')" == "0" ]]; then
-  SCHEDULE_ID=$(api POST /schedules "$(jq -n '{
-    title: "GenBGT Sample Live",
+SAMPLE_TITLE="GenBGT Sample Live"
+SCHEDULE_ID=$(api GET /schedules | jq -r --arg title "$SAMPLE_TITLE" 'map(select(.title == $title)) | first | .id // empty')
+if [[ -z "$SCHEDULE_ID" ]]; then
+  SCHEDULE_ID=$(api POST /schedules "$(jq -n --arg title "$SAMPLE_TITLE" '{
+    title: $title,
     group: "GenBGT Sample Band",
     date: "2027-03-20",
     open: "17:00",
@@ -154,21 +179,21 @@ if [[ "$(api GET /schedules | jq 'length')" == "0" ]]; then
     notes: "審査用のサンプル予定です。",
     is_public: false
   }')" | jq -r '.id')
-
-  api POST /traffic "$(jq -n --argjson id "$SCHEDULE_ID" '{schedule_id:$id,date:"2027-03-20",order:1,transportation:"🚄 新幹線",from:"東京",to:"新大阪",fare:14720,return_flag:true}')" >/dev/null
-  api POST /stay "$(jq -n --argjson id "$SCHEDULE_ID" '{schedule_id:$id,check_in:"2027-03-20",check_out:"2027-03-21",hotel_name:"Sample Hotel Osaka",fee:9800,breakfast_flag:true,status:"Keep"}')" >/dev/null
   echo "サンプル予定を作成しました (schedule id: $SCHEDULE_ID)"
-  REVIEW_USER_ID="$REVIEW_USER_ID" bash "$(dirname "$0")/renumber-review-data.sh"
 else
-  echo "既存の予定があるため、サンプル予定は作成しませんでした"
+  echo "サンプル予定は作成済みです (schedule id: $SCHEDULE_ID)"
 fi
 
-if [[ -n "$CREDENTIALS_FILE" ]]; then
-  umask 077
-  printf '%s\t%s\t%s\n' "$REVIEW_USER_ID" "$REVIEW_EMAIL" "$REVIEW_PASSWORD" >>"$CREDENTIALS_FILE"
-  echo "認証情報を $CREDENTIALS_FILE に追記しました"
-else
-  printf 'REVIEW_EMAIL=%s\n' "$REVIEW_EMAIL"
-  printf 'REVIEW_PASSWORD=%s\n' "$REVIEW_PASSWORD"
+if [[ "$(api GET "/traffic?schedule_id=$SCHEDULE_ID" | jq 'length')" == "0" ]]; then
+  api POST /traffic "$(jq -n --argjson id "$SCHEDULE_ID" '{schedule_id:$id,date:"2027-03-20",order:1,transportation:"🚄 新幹線",from:"東京",to:"新大阪",fare:14720,return_flag:true}')" >/dev/null
+  echo "サンプル交通を作成しました"
 fi
-printf 'LOGIN_HTTP_STATUS=%s\n' "$LOGIN_STATUS"
+
+if [[ "$(api GET "/stay?schedule_id=$SCHEDULE_ID" | jq 'length')" == "0" ]]; then
+  api POST /stay "$(jq -n --argjson id "$SCHEDULE_ID" '{schedule_id:$id,check_in:"2027-03-20",check_out:"2027-03-21",hotel_name:"Sample Hotel Osaka",fee:9800,breakfast_flag:true,status:"Keep"}')" >/dev/null
+  echo "サンプル宿泊を作成しました"
+fi
+
+# 正のIDの行だけを振り直すため、作成済みの場合や前回の振り直しが失敗した場合も再実行できる
+REVIEW_USER_ID="$REVIEW_USER_ID" bash "$(dirname "$0")/renumber-review-data.sh"
+echo "審査用ユーザーの準備が完了しました"

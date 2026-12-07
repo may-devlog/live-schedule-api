@@ -99,8 +99,13 @@ aws ssm wait command-executed \
   --command-id "$COMMAND_ID" \
   --instance-id "$INSTANCE_ID" || true
 
-aws ssm get-command-invocation \
+RESULT=$(aws ssm get-command-invocation \
   --region "$AWS_REGION" \
   --command-id "$COMMAND_ID" \
   --instance-id "$INSTANCE_ID" \
-  --query '{Status:Status,StandardOutput:StandardOutputContent,StandardError:StandardErrorContent}'
+  --query '{Status:Status,StandardOutput:StandardOutputContent,StandardError:StandardErrorContent}')
+echo "$RESULT"
+if [[ "$(jq -r .Status <<<"$RESULT")" != "Success" ]]; then
+  echo "IDの振り直しに失敗しました" >&2
+  exit 1
+fi

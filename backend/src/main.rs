@@ -32,6 +32,10 @@ use resend_rs::{Resend, Result};
 struct Claims {
     user_id: i32,
     exp: usize,
+    // 発行時刻（UNIX秒）。users.sessions_revoked_before より前に発行されたトークンを失効扱いにする。
+    // この項目を持たない旧トークンは0として扱う
+    #[serde(default)]
+    iat: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1173,6 +1177,7 @@ fn create_token(user_id: i32) -> String {
     let claims = Claims {
         user_id,
         exp: expiration,
+        iat: Utc::now().timestamp(),
     };
 
     let jwt_secret = get_jwt_secret();
@@ -1184,7 +1189,7 @@ fn create_token(user_id: i32) -> String {
     .unwrap()
 }
 
-fn verify_token(token: &str) -> Result<i32, StatusCode> {
+fn verify_token(token: &str) -> Result<Claims, StatusCode> {
     let jwt_secret = get_jwt_secret();
     let token_data = decode::<Claims>(
         token,
@@ -1197,7 +1202,83 @@ fn verify_token(token: &str) -> Result<i32, StatusCode> {
     })?;
 
     eprintln!("[VerifyToken] Token verified successfully, user_id: {}", token_data.claims.user_id);
-    Ok(token_data.claims.user_id)
+    Ok(token_data.claims)
+}
+
+// 署名が正しいトークンでも、ユーザーが削除済みの場合や、
+// users.sessions_revoked_before より前に発行された場合は401にする。
+// 401を受けたアプリは自動でログアウトし、ログイン画面へ戻る
+async fn ensure_session_active(pool: &Pool<Sqlite>, claims: &Claims) -> Result<(), StatusCode> {
+    let row: Option<(Option<i64>,)> = sqlx::query_as("SELECT sessions_revoked_before FROM users WHERE id = ?")
+        .bind(claims.user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| {
+            eprintln!("[VerifyToken] Failed to check session: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    match row {
+        None => {
+            eprintln!("[VerifyToken] User {} no longer exists", claims.user_id);
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        Some((Some(revoked_before),)) if claims.iat < revoked_before => {
+            eprintln!("[VerifyToken] Token for user {} was issued before sessions were revoked", claims.user_id);
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod session_revocation_tests {
+    use super::*;
+
+    async fn pool_with_user(revoked_before: Option<i64>) -> Pool<Sqlite> {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        init_db(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, email, password_hash, sessions_revoked_before) VALUES (-1, 'review@example.com', 'unused', ?)")
+            .bind(revoked_before)
+            .execute(&pool).await.unwrap();
+        pool
+    }
+
+    fn claims(user_id: i32, iat: i64) -> Claims {
+        Claims { user_id, exp: usize::MAX, iat }
+    }
+
+    #[tokio::test]
+    async fn accepts_tokens_when_sessions_were_never_revoked() {
+        let pool = pool_with_user(None).await;
+        assert_eq!(ensure_session_active(&pool, &claims(-1, 0)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn rejects_tokens_issued_before_revocation() {
+        let pool = pool_with_user(Some(1_000)).await;
+        assert_eq!(ensure_session_active(&pool, &claims(-1, 999)).await, Err(StatusCode::UNAUTHORIZED));
+        // iatを持たない旧トークンも失効対象になる
+        assert_eq!(ensure_session_active(&pool, &claims(-1, 0)).await, Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(ensure_session_active(&pool, &claims(-1, 1_000)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn rejects_tokens_of_deleted_users() {
+        let pool = pool_with_user(None).await;
+        assert_eq!(ensure_session_active(&pool, &claims(2, 0)).await, Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn legacy_tokens_without_issued_at_still_decode() {
+        std::env::set_var("JWT_SECRET", std::env::var("JWT_SECRET").unwrap_or_else(|_| "test-secret-test-secret-test-secret".to_string()));
+        #[derive(Serialize)]
+        struct LegacyClaims { user_id: i32, exp: usize }
+        let exp = (Utc::now().timestamp() + 60) as usize;
+        let token = encode(&Header::default(), &LegacyClaims { user_id: 1, exp }, &EncodingKey::from_secret(get_jwt_secret().as_ref())).unwrap();
+        let decoded = verify_token(&token).unwrap();
+        assert_eq!((decoded.user_id, decoded.iat), (1, 0));
+        assert!(verify_token(&create_token(1)).unwrap().iat > 0);
+    }
 }
 
 fn extract_token_from_header(headers: &HeaderMap) -> Result<String, StatusCode> {
@@ -1254,8 +1335,14 @@ where
         // 通常の認証処理（コードは残しておく）
         let headers = &parts.headers;
         let token = extract_token_from_header(headers)?;
-        let user_id = verify_token(&token)?;
-        Ok(AuthenticatedUser { user_id })
+        let claims = verify_token(&token)?;
+        let pool = parts
+            .extensions
+            .get::<Pool<Sqlite>>()
+            .cloned()
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        ensure_session_active(&pool, &claims).await?;
+        Ok(AuthenticatedUser { user_id: claims.user_id })
     }
 }
 
@@ -9247,6 +9334,10 @@ async fn init_db(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN travel_sharing_enabled INTEGER NOT NULL DEFAULT 1")
+        .execute(pool)
+        .await;
+    // この時刻（UNIX秒）より前に発行されたトークンを失効させる。審査用アカウントの再発行時などに設定する
+    let _ = sqlx::query("ALTER TABLE users ADD COLUMN sessions_revoked_before INTEGER")
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN avatar_data_url TEXT")
