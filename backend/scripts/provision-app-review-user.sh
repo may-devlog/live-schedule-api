@@ -8,7 +8,7 @@
 #   Google Play : REVIEW_USER_ID=-2 REVIEW_EMAIL=play-review@genbgt.com REVIEW_SHARE_ID=play-review
 #
 # 同じIDとメールアドレスのユーザーが既にある場合はパスワードとプランを更新する。
-# 作成・更新のたびに users.sessions_revoked_before を現在時刻にし、
+# 作成・更新のたびに、パスワードと同じ更新で users.session_generation を新しい乱数に切り替え、
 # 以前に発行されたトークン（同じIDで作り直す前のセッションを含む）を失効させる。
 # パスワードはbcryptハッシュにしてから送るため、平文はサーバーやSSMの履歴に残らない。
 # サンプル予定・交通・宿泊は不足しているものだけをAPIから作成するため、途中で失敗しても再実行で補える。
@@ -51,7 +51,7 @@ REMOTE_COMMAND=$(cat <<EOF
 set -euo pipefail
 pid=\$(systemctl show live-schedule-api -p MainPID --value)
 REVIEW_CONFIG='$CONFIG' python3 - "\$pid" <<'REMOTE'
-import base64, json, os, sqlite3, sys, time
+import base64, json, os, secrets, sqlite3, sys, time
 cfg = json.loads(base64.b64decode(os.environ["REVIEW_CONFIG"]))
 pid = sys.argv[1]
 env = dict(x.split(b"=", 1) for x in open(f"/proc/{pid}/environ", "rb").read().split(b"\0") if b"=" in x)
@@ -64,10 +64,11 @@ with sqlite3.connect(backup) as dst:
     con.backup(dst)
 print("BACKUP_FILE=" + backup)
 now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-revoked_before = int(time.time())
+# 0は世代を持たない旧トークンと一致するため使わない。削除後に同じIDで作り直した場合も以前の世代と重ならない
+session_generation = secrets.randbelow(2**62) + 1
 # バックエンドの起動時マイグレーションと同じ列。未デプロイの環境でも作成できるよう、なければ追加する
-if "sessions_revoked_before" not in [r[1] for r in con.execute("PRAGMA table_info(users)")]:
-    con.execute("ALTER TABLE users ADD COLUMN sessions_revoked_before INTEGER")
+if "session_generation" not in [r[1] for r in con.execute("PRAGMA table_info(users)")]:
+    con.execute("ALTER TABLE users ADD COLUMN session_generation INTEGER NOT NULL DEFAULT 0")
 with con:
     con.execute("BEGIN IMMEDIATE")
     by_id = con.execute("SELECT email FROM users WHERE id = ?", (cfg["id"],)).fetchone()
@@ -84,18 +85,18 @@ with con:
         con.execute(
             "UPDATE users SET password_hash=?, email_verified=1, share_id=?, display_name=?, sharing_enabled=0, plan=?, "
             "premium_started_at=CASE WHEN ?='premium' THEN COALESCE(premium_started_at, ?) ELSE NULL END, "
-            "sessions_revoked_before=?, updated_at=? WHERE id=?",
-            (cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], cfg["plan"], now, revoked_before, now, cfg["id"]),
+            "session_generation=?, updated_at=? WHERE id=?",
+            (cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], cfg["plan"], now, session_generation, now, cfg["id"]),
         )
         print("UPDATED")
     else:
         con.execute(
-            "INSERT INTO users (id, email, password_hash, email_verified, share_id, display_name, sharing_enabled, plan, premium_started_at, sessions_revoked_before, created_at, updated_at) "
+            "INSERT INTO users (id, email, password_hash, email_verified, share_id, display_name, sharing_enabled, plan, premium_started_at, session_generation, created_at, updated_at) "
             "VALUES (?, ?, ?, 1, ?, ?, 0, ?, ?, ?, ?, ?)",
-            (cfg["id"], cfg["email"], cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], premium_started_at, revoked_before, now, now),
+            (cfg["id"], cfg["email"], cfg["password_hash"], cfg["share_id"], cfg["display_name"], cfg["plan"], premium_started_at, session_generation, now, now),
         )
         print("CREATED")
-for row in con.execute("SELECT id, email, email_verified, share_id, display_name, sharing_enabled, plan, sessions_revoked_before FROM users WHERE id = ?", (cfg["id"],)):
+for row in con.execute("SELECT id, email, email_verified, share_id, display_name, sharing_enabled, plan FROM users WHERE id = ?", (cfg["id"],)):
     print(*row, sep="\t")
 REMOTE
 EOF
