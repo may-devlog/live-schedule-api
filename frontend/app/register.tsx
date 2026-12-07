@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Platform,
@@ -14,10 +14,13 @@ import { useAuth } from '@/contexts/AuthContext';
 import { IconEye, IconEyeOff } from '@/components/FeatherSvgIcons';
 import { AuthHeader, BrandMark, PublicFooter } from '@/components/GenBGTBrand';
 import { useTheme, type ThemeColors } from '@/contexts/ThemeContext';
+import { API_BASE } from '@/constants/api';
 
-// 新規ユーザー登録はバックエンド側で一時的に停止している（ALLOW_USER_REGISTRATION）。
-// フォームを送信しても必ず失敗するため、送信前に案内して入力自体をできないようにする。
-const REGISTRATION_SUSPENDED = true;
+// 新規ユーザー登録の受付可否はバックエンドの環境変数 ALLOW_USER_REGISTRATION で切り替える。
+// 停止中はフォームを送信しても必ず失敗するため、送信前に案内して入力自体をできないようにする。
+// 状態を取得できなかったときは受付中として扱い、可否の最終判定は登録APIに任せる。
+type RegistrationStatus = 'checking' | 'open' | 'suspended';
+const REGISTRATION_STATUS_TIMEOUT_MS = 5000;
 
 export default function RegisterScreen() {
   const { colors } = useTheme();
@@ -28,8 +31,40 @@ export default function RegisterScreen() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [registrationStatus, setRegistrationStatus] = useState<RegistrationStatus>('checking');
   const { register } = useAuth();
   const router = useRouter();
+  const registrationSuspended = registrationStatus === 'suspended';
+  const formLocked = registrationStatus !== 'open';
+
+  useEffect(() => {
+    let cancelled = false;
+    // 状態確認は補助的なものなので、応答や本文の受信が止まっても入力欄を無効にしたままにしない。
+    // 上限時間で中断し、取得失敗時と同じく受付中として扱う（中断は本文の読み取り中にも効く）。
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REGISTRATION_STATUS_TIMEOUT_MS);
+    const checkRegistrationStatus = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/auth/registration-status`, { signal: controller.signal });
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        const data = await res.json();
+        if (!cancelled) setRegistrationStatus(data?.enabled === false ? 'suspended' : 'open');
+      } catch (statusError) {
+        if (!cancelled) {
+          console.warn('[Register] Failed to load registration status:', statusError);
+          setRegistrationStatus('open');
+        }
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
+    checkRegistrationStatus();
+    return () => {
+      cancelled = true;
+      clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, []);
 
   const handleSubmit = async () => {
     if (!email.trim() || !password.trim() || !shareId.trim()) {
@@ -76,7 +111,7 @@ export default function RegisterScreen() {
             <Text style={styles.title}>新規登録</Text>
             <Text style={styles.subtitle}>GenBGTのアカウントを作成しましょう。</Text>
 
-            {REGISTRATION_SUSPENDED && (
+            {registrationSuspended && (
               <View style={styles.noticeBox}>
                 <Text style={styles.noticeTitle}>現在、新規ユーザー登録を停止しています</Text>
                 <Text style={styles.noticeBody}>大変申し訳ございませんが、しばらくお待ちください。既にアカウントをお持ちの方はログインしてご利用いただけます。</Text>
@@ -94,7 +129,7 @@ export default function RegisterScreen() {
               keyboardType="email-address"
               autoCapitalize="none"
               autoCorrect={false}
-              editable={!loading && !REGISTRATION_SUSPENDED}
+              editable={!loading && !formLocked}
             />
 
             <Text style={styles.label}>ユーザーID</Text>
@@ -106,7 +141,7 @@ export default function RegisterScreen() {
               onChangeText={(text) => { setShareId(text); setError(null); }}
               autoCapitalize="none"
               autoCorrect={false}
-              editable={!loading && !REGISTRATION_SUSPENDED}
+              editable={!loading && !formLocked}
             />
 
             <Text style={styles.label}>パスワード</Text>
@@ -120,7 +155,7 @@ export default function RegisterScreen() {
                 secureTextEntry={!showPassword}
                 autoCapitalize="none"
                 autoCorrect={false}
-                editable={!loading && !REGISTRATION_SUSPENDED}
+                editable={!loading && !formLocked}
                 underlineColorAndroid="transparent"
               />
               <TouchableOpacity style={styles.passwordToggle} onPress={() => setShowPassword(!showPassword)} disabled={loading} accessibilityLabel="パスワードを表示">
@@ -131,9 +166,9 @@ export default function RegisterScreen() {
             {!!error && <View style={styles.errorBox}><Text style={styles.errorText}>{error}</Text></View>}
 
             <TouchableOpacity
-              style={[styles.registerButton, (loading || REGISTRATION_SUSPENDED) && styles.buttonDisabled]}
+              style={[styles.registerButton, (loading || formLocked) && styles.buttonDisabled]}
               onPress={handleSubmit}
-              disabled={loading || REGISTRATION_SUSPENDED}
+              disabled={loading || formLocked}
             >
               {loading ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.registerButtonText}>登録</Text>}
             </TouchableOpacity>
