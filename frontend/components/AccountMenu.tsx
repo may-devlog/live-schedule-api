@@ -684,7 +684,9 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                 <Text style={styles.trialTitle}>{plan === 'premium' ? 'プレミアムプランをご利用中です' : 'GenBGT プレミアム'}</Text>
                 {plan !== 'premium' && !subscriptionInProgress && applePrice && (
                   <>
-                    {renderPremiumOffer(applePrice.currencyCode === 'JPY' ? applePrice.displayPrice : null, () => runApplePurchase(false), appleBusy)}
+                    {/* 購入前に価格を必ず表示する（App Store Reviewガイドライン3.1.2）。
+                        StoreKitのdisplayPriceは利用者のストアフロントの通貨で整形済みのため、通貨で絞り込まずそのまま表示する */}
+                    {renderPremiumOffer(applePrice.displayPrice || null, () => runApplePurchase(false), appleBusy)}
                     <View style={styles.appleLegalLinks}>
                       <TouchableOpacity onPress={() => {
                         Linking.openURL('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/')
