@@ -2138,6 +2138,48 @@ async fn health_check() -> &'static str {
     "OK"
 }
 
+// 新規ユーザー登録の受付可否。ALLOW_USER_REGISTRATION が 1 / true / yes のときだけ受け付ける。
+// アプリは /auth/registration-status でこの値を読むため、再ビルドせずに環境変数だけで停止・再開できる。
+fn registration_enabled_from(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_lowercase()).as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+fn is_user_registration_enabled() -> bool {
+    registration_enabled_from(std::env::var("ALLOW_USER_REGISTRATION").ok().as_deref())
+}
+
+#[derive(Serialize)]
+struct RegistrationStatusResponse {
+    enabled: bool,
+}
+
+async fn get_registration_status() -> Json<RegistrationStatusResponse> {
+    Json(RegistrationStatusResponse { enabled: is_user_registration_enabled() })
+}
+
+#[cfg(test)]
+mod registration_toggle_tests {
+    use super::registration_enabled_from;
+
+    #[test]
+    fn enabled_only_for_explicit_truthy_values() {
+        for value in ["1", "true", "TRUE", "yes", " Yes "] {
+            assert!(registration_enabled_from(Some(value)), "{value} should enable registration");
+        }
+    }
+
+    #[test]
+    fn disabled_when_unset_or_other_values() {
+        assert!(!registration_enabled_from(None));
+        for value in ["", "0", "false", "no", "on"] {
+            assert!(!registration_enabled_from(Some(value)), "{value} should not enable registration");
+        }
+    }
+}
+
 // メールアドレスの簡易バリデーション
 fn is_valid_email(email: &str) -> bool {
     email.contains('@') && email.contains('.') && email.len() > 5
@@ -2244,12 +2286,8 @@ async fn register(
     println!("[REGISTER] Received registration request for email: {}", payload.email);
 
     // 環境変数で新規ユーザー登録を制御
-    let allow_registration = std::env::var("ALLOW_USER_REGISTRATION")
-        .unwrap_or_else(|_| "0".to_string())
-        .to_lowercase();
-    
-    if allow_registration != "1" && allow_registration != "true" && allow_registration != "yes" {
-        println!("[REGISTER] User registration is disabled (ALLOW_USER_REGISTRATION={})", allow_registration);
+    if !is_user_registration_enabled() {
+        println!("[REGISTER] User registration is disabled (ALLOW_USER_REGISTRATION is not enabled)");
         return Err((
             StatusCode::FORBIDDEN,
             Json(ErrorResponse {
@@ -8856,6 +8894,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health_check))
         .route("/contact", post(submit_contact))
         .route("/auth/register", post(register))
+        .route("/auth/registration-status", get(get_registration_status))
         .route("/auth/login", post(login))
         .route("/auth/verify-email", post(verify_email))
         .route("/auth/request-password-reset", post(request_password_reset))
