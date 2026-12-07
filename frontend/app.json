@@ -10,7 +10,7 @@
     "newArchEnabled": true,
     "ios": {
       "bundleIdentifier": "com.genbgt.app",
-      "buildNumber": "12",
+      "buildNumber": "13",
       "supportsTablet": true,
       "config": {
         "usesNonExemptEncryption": false
