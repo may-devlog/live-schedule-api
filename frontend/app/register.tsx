@@ -20,6 +20,7 @@ import { API_BASE } from '@/constants/api';
 // 停止中はフォームを送信しても必ず失敗するため、送信前に案内して入力自体をできないようにする。
 // 状態を取得できなかったときは受付中として扱い、可否の最終判定は登録APIに任せる。
 type RegistrationStatus = 'checking' | 'open' | 'suspended';
+const REGISTRATION_STATUS_TIMEOUT_MS = 5000;
 
 export default function RegisterScreen() {
   const { colors } = useTheme();
@@ -38,19 +39,31 @@ export default function RegisterScreen() {
 
   useEffect(() => {
     let cancelled = false;
+    // 状態確認は補助的なものなので、応答や本文の受信が止まっても入力欄を無効にしたままにしない。
+    // 上限時間で中断し、取得失敗時と同じく受付中として扱う（中断は本文の読み取り中にも効く）。
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REGISTRATION_STATUS_TIMEOUT_MS);
     const checkRegistrationStatus = async () => {
       try {
-        const res = await fetch(`${API_BASE}/auth/registration-status`);
+        const res = await fetch(`${API_BASE}/auth/registration-status`, { signal: controller.signal });
         if (!res.ok) throw new Error(`status ${res.status}`);
         const data = await res.json();
         if (!cancelled) setRegistrationStatus(data?.enabled === false ? 'suspended' : 'open');
       } catch (statusError) {
-        console.warn('[Register] Failed to load registration status:', statusError);
-        if (!cancelled) setRegistrationStatus('open');
+        if (!cancelled) {
+          console.warn('[Register] Failed to load registration status:', statusError);
+          setRegistrationStatus('open');
+        }
+      } finally {
+        clearTimeout(timeoutId);
       }
     };
     checkRegistrationStatus();
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      clearTimeout(timeoutId);
+      controller.abort();
+    };
   }, []);
 
   const handleSubmit = async () => {
