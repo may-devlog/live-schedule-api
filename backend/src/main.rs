@@ -32,6 +32,10 @@ use resend_rs::{Resend, Result};
 struct Claims {
     user_id: i32,
     exp: usize,
+    // 発行時の users.session_generation。ログイン時にパスワードハッシュと同じ読み取りで取得し、
+    // 認証時に現在の値と異なれば失効扱いにする。この項目を持たない旧トークンは0（列の既定値）として扱う
+    #[serde(default)]
+    session_generation: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -495,6 +499,14 @@ struct UserRow {
     sharing_enabled: i32, // 0/1
     created_at: Option<String>,
     updated_at: Option<String>,
+}
+
+// ログイン時に、ユーザー情報とセッション世代を1回の読み取りで取得するための行
+#[derive(sqlx::FromRow)]
+struct LoginRow {
+    #[sqlx(flatten)]
+    user: UserRow,
+    session_generation: i64,
 }
 
 // JWT秘密鍵（環境変数から読み込む）
@@ -1164,7 +1176,7 @@ async fn send_contact_emails(name: &str, email: &str, subject: &str, message: &s
     }
 }
 
-fn create_token(user_id: i32) -> String {
+fn create_token(user_id: i32, session_generation: i64) -> String {
     let expiration = Utc::now()
         .checked_add_signed(chrono::Duration::days(30))
         .expect("valid timestamp")
@@ -1173,6 +1185,7 @@ fn create_token(user_id: i32) -> String {
     let claims = Claims {
         user_id,
         exp: expiration,
+        session_generation,
     };
 
     let jwt_secret = get_jwt_secret();
@@ -1184,7 +1197,7 @@ fn create_token(user_id: i32) -> String {
     .unwrap()
 }
 
-fn verify_token(token: &str) -> Result<i32, StatusCode> {
+fn verify_token(token: &str) -> Result<Claims, StatusCode> {
     let jwt_secret = get_jwt_secret();
     let token_data = decode::<Claims>(
         token,
@@ -1197,7 +1210,86 @@ fn verify_token(token: &str) -> Result<i32, StatusCode> {
     })?;
 
     eprintln!("[VerifyToken] Token verified successfully, user_id: {}", token_data.claims.user_id);
-    Ok(token_data.claims.user_id)
+    Ok(token_data.claims)
+}
+
+// 署名が正しいトークンでも、ユーザーが削除済みの場合や、
+// 発行後にセッション世代（users.session_generation）が切り替わった場合は401にする。
+// 世代は審査用アカウントの再発行などでパスワードと同じ更新で切り替えるため、
+// 発行時刻の境界や、更新前のパスワードで認証を終えた並行ログインのトークンも区別できる。
+// 401を受けたアプリは自動でログアウトし、ログイン画面へ戻る
+async fn ensure_session_active(pool: &Pool<Sqlite>, claims: &Claims) -> Result<(), StatusCode> {
+    let row: Option<(i64,)> = sqlx::query_as("SELECT session_generation FROM users WHERE id = ?")
+        .bind(claims.user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| {
+            eprintln!("[VerifyToken] Failed to check session: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    match row {
+        None => {
+            eprintln!("[VerifyToken] User {} no longer exists", claims.user_id);
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        Some((generation,)) if generation != claims.session_generation => {
+            eprintln!("[VerifyToken] Token for user {} belongs to a revoked session generation", claims.user_id);
+            Err(StatusCode::UNAUTHORIZED)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod session_revocation_tests {
+    use super::*;
+
+    async fn pool_with_user(generation: i64) -> Pool<Sqlite> {
+        let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        init_db(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, email, password_hash, session_generation) VALUES (-1, 'review@example.com', 'unused', ?)")
+            .bind(generation)
+            .execute(&pool).await.unwrap();
+        pool
+    }
+
+    fn claims(user_id: i32, session_generation: i64) -> Claims {
+        Claims { user_id, exp: usize::MAX, session_generation }
+    }
+
+    #[tokio::test]
+    async fn accepts_tokens_of_the_current_generation() {
+        let pool = pool_with_user(0).await;
+        // 世代を持たない旧トークン（0）は、世代を切り替えていないユーザーでは有効のまま
+        assert_eq!(ensure_session_active(&pool, &claims(-1, 0)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn rejects_tokens_of_a_previous_generation() {
+        let pool = pool_with_user(0).await;
+        sqlx::query("UPDATE users SET password_hash = 'new', session_generation = 42 WHERE id = -1")
+            .execute(&pool).await.unwrap();
+        assert_eq!(ensure_session_active(&pool, &claims(-1, 0)).await, Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(ensure_session_active(&pool, &claims(-1, 42)).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn rejects_tokens_of_deleted_users() {
+        let pool = pool_with_user(0).await;
+        assert_eq!(ensure_session_active(&pool, &claims(2, 0)).await, Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn legacy_tokens_without_generation_still_decode() {
+        std::env::set_var("JWT_SECRET", std::env::var("JWT_SECRET").unwrap_or_else(|_| "test-secret-test-secret-test-secret".to_string()));
+        #[derive(Serialize)]
+        struct LegacyClaims { user_id: i32, exp: usize }
+        let exp = (Utc::now().timestamp() + 60) as usize;
+        let token = encode(&Header::default(), &LegacyClaims { user_id: 1, exp }, &EncodingKey::from_secret(get_jwt_secret().as_ref())).unwrap();
+        let decoded = verify_token(&token).unwrap();
+        assert_eq!((decoded.user_id, decoded.session_generation), (1, 0));
+        assert_eq!(verify_token(&create_token(1, 7)).unwrap().session_generation, 7);
+    }
 }
 
 fn extract_token_from_header(headers: &HeaderMap) -> Result<String, StatusCode> {
@@ -1254,8 +1346,14 @@ where
         // 通常の認証処理（コードは残しておく）
         let headers = &parts.headers;
         let token = extract_token_from_header(headers)?;
-        let user_id = verify_token(&token)?;
-        Ok(AuthenticatedUser { user_id })
+        let claims = verify_token(&token)?;
+        let pool = parts
+            .extensions
+            .get::<Pool<Sqlite>>()
+            .cloned()
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        ensure_session_active(&pool, &claims).await?;
+        Ok(AuthenticatedUser { user_id: claims.user_id })
     }
 }
 
@@ -2362,8 +2460,10 @@ async fn login(
 
     // ユーザーを検索
     eprintln!("[LOGIN] Attempting to login with email: {}", payload.email);
-    let user: Option<UserRow> = sqlx::query_as::<_, UserRow>(
-        "SELECT id, email, password_hash, email_verified, verification_token, password_reset_token, password_reset_expires, email_change_token, email_change_expires, new_email, share_id, sharing_enabled, created_at, updated_at FROM users WHERE email = ?",
+    // セッション世代はパスワードハッシュと同じ読み取りで取得する。
+    // 認証中にパスワードと世代が切り替わっても、更新前のハッシュで認証したトークンは更新前の世代になり失効する
+    let row: Option<LoginRow> = sqlx::query_as::<_, LoginRow>(
+        "SELECT id, email, password_hash, email_verified, verification_token, password_reset_token, password_reset_expires, email_change_token, email_change_expires, new_email, share_id, sharing_enabled, created_at, updated_at, session_generation FROM users WHERE email = ?",
     )
     .bind(&payload.email)
     .fetch_optional(&pool)
@@ -2378,6 +2478,8 @@ async fn login(
         )
     })?;
     
+    let session_generation = row.as_ref().map(|r| r.session_generation).unwrap_or_default();
+    let user = row.map(|r| r.user);
     eprintln!("[LOGIN] User lookup result: {:?}", user.as_ref().map(|u| (u.id, &u.email)));
 
     let user = user.ok_or((
@@ -2416,7 +2518,7 @@ async fn login(
         }));
     }
 
-    let token = create_token(user.id as i32);
+    let token = create_token(user.id as i32, session_generation);
 
     Ok(Json(AuthResponse {
         token: Some(token),
@@ -8517,8 +8619,9 @@ async fn get_user_id_by_email(pool: &Pool<Sqlite>, email: &str) -> Option<i32> {
 }
 
 // データベースから最初のユーザーIDを取得するヘルパー関数
+// ストア審査用ユーザーは負のIDで作成するため、通常ユーザー（正のID）だけを対象にする
 async fn get_first_user_id(pool: &Pool<Sqlite>) -> Option<i32> {
-    let result: Option<(i64,)> = sqlx::query_as("SELECT id FROM users ORDER BY id LIMIT 1")
+    let result: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE id > 0 ORDER BY id LIMIT 1")
         .fetch_optional(pool)
         .await
         .ok()
@@ -9246,6 +9349,11 @@ async fn init_db(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN travel_sharing_enabled INTEGER NOT NULL DEFAULT 1")
+        .execute(pool)
+        .await;
+    // セッション世代。JWTに含め、値を切り替えるとそれ以前に発行したトークンを失効させる。
+    // 審査用アカウントの再発行時に、パスワードと同じ更新で切り替える
+    let _ = sqlx::query("ALTER TABLE users ADD COLUMN session_generation INTEGER NOT NULL DEFAULT 0")
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN avatar_data_url TEXT")

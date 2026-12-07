@@ -425,9 +425,12 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
       void toggleSharing(enabled);
       return;
     }
+    // iOS版（ビルド12）は審査メモと合わせ、アプリ内にないユーザー検索・通報には触れない文言にしている
     Alert.alert(
       '公開共有のルール',
-      '共有を有効にすると、共有URLを知る人やユーザーIDで検索した人が共有情報を閲覧できます。嫌がらせ、差別、性的・暴力的な内容、他人の個人情報の無断公開は禁止です。違反は通報でき、運営が公開を停止する場合があります。',
+      Platform.OS === 'ios'
+        ? '共有を有効にすると、共有URLを知る人が共有情報を閲覧できます。嫌がらせ、差別、性的・暴力的な内容、他人の個人情報の無断公開は禁止です。違反があった場合、運営が公開を停止することがあります。'
+        : '共有を有効にすると、共有URLを知る人やユーザーIDで検索した人が共有情報を閲覧できます。嫌がらせ、差別、性的・暴力的な内容、他人の個人情報の無断公開は禁止です。違反は通報でき、運営が公開を停止する場合があります。',
       [
         { text: 'キャンセル', style: 'cancel' },
         { text: '利用規約', onPress: () => { onClose(); router.push('/terms'); } },
@@ -684,7 +687,9 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                 <Text style={styles.trialTitle}>{plan === 'premium' ? 'プレミアムプランをご利用中です' : 'GenBGT プレミアム'}</Text>
                 {plan !== 'premium' && !subscriptionInProgress && applePrice && (
                   <>
-                    {renderPremiumOffer(applePrice.currencyCode === 'JPY' ? applePrice.displayPrice : null, () => runApplePurchase(false), appleBusy)}
+                    {/* 購入前に価格を必ず表示する（App Store Reviewガイドライン3.1.2）。
+                        StoreKitのdisplayPriceは利用者のストアフロントの通貨で整形済みのため、通貨で絞り込まずそのまま表示する */}
+                    {renderPremiumOffer(applePrice.displayPrice || null, () => runApplePurchase(false), appleBusy)}
                     <View style={styles.appleLegalLinks}>
                       <TouchableOpacity onPress={() => {
                         Linking.openURL('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/')
