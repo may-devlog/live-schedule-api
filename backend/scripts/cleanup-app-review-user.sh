@@ -1,13 +1,13 @@
 #!/bin/bash
 
-# App Store の審査完了後に、審査専用ユーザーとそのデータを削除し、
+# ストア審査の完了後に、審査専用ユーザーとそのデータを削除し、
 # 審査データで進んだ SQLite の AUTOINCREMENT を現存データの最大値へ戻す。
 
 set -euo pipefail
 
 INSTANCE_ID="${EC2_INSTANCE_ID:?EC2_INSTANCE_ID を設定してください}"
 AWS_REGION="${AWS_REGION:-ap-northeast-1}"
-REVIEW_EMAIL="${REVIEW_EMAIL:-app-review@genbgt.com}"
+REVIEW_EMAIL="${REVIEW_EMAIL:?REVIEW_EMAIL を設定してください（例: app-review@genbgt.com, play-review@genbgt.com）}"
 
 printf '本番環境から %s と関連データを削除します。\n' "$REVIEW_EMAIL"
 printf '実行するにはメールアドレスをもう一度入力してください: '
@@ -37,6 +37,9 @@ REMOTE_COMMAND=$(jq -n -r --arg email "$REVIEW_EMAIL" '
     "DELETE FROM masked_locations WHERE user_id=$REVIEW_USER_ID; " +
     "DELETE FROM select_options WHERE user_id=$REVIEW_USER_ID; " +
     "DELETE FROM stay_select_options WHERE user_id=$REVIEW_USER_ID; " +
+    "DELETE FROM billing_attempts WHERE user_id=$REVIEW_USER_ID; " +
+    "DELETE FROM apple_purchase_tokens WHERE user_id=$REVIEW_USER_ID; " +
+    "DELETE FROM apple_billing_accounts WHERE user_id=$REVIEW_USER_ID; " +
     "DELETE FROM subscriptions WHERE user_id=$REVIEW_USER_ID; " +
     "DELETE FROM schedules WHERE user_id=$REVIEW_USER_ID; " +
     "DELETE FROM users WHERE id=$REVIEW_USER_ID; " +

@@ -8517,8 +8517,9 @@ async fn get_user_id_by_email(pool: &Pool<Sqlite>, email: &str) -> Option<i32> {
 }
 
 // データベースから最初のユーザーIDを取得するヘルパー関数
+// ストア審査用ユーザーは負のIDで作成するため、通常ユーザー（正のID）だけを対象にする
 async fn get_first_user_id(pool: &Pool<Sqlite>) -> Option<i32> {
-    let result: Option<(i64,)> = sqlx::query_as("SELECT id FROM users ORDER BY id LIMIT 1")
+    let result: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE id > 0 ORDER BY id LIMIT 1")
         .fetch_optional(pool)
         .await
         .ok()
