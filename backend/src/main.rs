@@ -730,8 +730,9 @@ fn get_email_from() -> String {
 
 // メール送信（開発環境ではコンソールに出力、本番環境ではResendを使用）
 async fn send_verification_email(email: &str, token: &str) {
-    let base_url = get_base_url();
-    let verification_url = format!("{}/verify-email?token={}", base_url, urlencoding::encode(token));
+    // 確認ページはフロントエンド側（/verify-email）にあるため、APIのBASE_URLではなくFRONTEND_URLを使う
+    let frontend_url = get_frontend_url();
+    let verification_url = format!("{}/verify-email?token={}", frontend_url.trim_end_matches('/'), urlencoding::encode(token));
     
     // 環境変数からResend APIキーを取得
     if let Ok(api_key) = std::env::var("RESEND_API_KEY") {
@@ -996,8 +997,9 @@ async fn send_expo_push_notifications(
 }
 
 async fn send_email_change_verification_email(new_email: &str, token: &str) {
-    let base_url = get_base_url();
-    let verification_url = format!("{}/verify-email-change?token={}", base_url, urlencoding::encode(token));
+    // 確認ページはフロントエンド側（/verify-email-change）にあるため、FRONTEND_URLを使う
+    let frontend_url = get_frontend_url();
+    let verification_url = format!("{}/verify-email-change?token={}", frontend_url.trim_end_matches('/'), urlencoding::encode(token));
     
     // 環境変数からResend APIキーを取得
     if let Ok(api_key) = std::env::var("RESEND_API_KEY") {
@@ -2151,18 +2153,61 @@ fn is_user_registration_enabled() -> bool {
     registration_enabled_from(std::env::var("ALLOW_USER_REGISTRATION").ok().as_deref())
 }
 
+// 登録を一般公開する前の本番テスト用。REGISTRATION_ALLOWED_EMAILS にカンマ区切りで書いたアドレスだけは、
+// ALLOW_USER_REGISTRATION が無効でも登録できる。比較は前後の空白を除き、大文字小文字を区別しない。
+fn registration_allowed_emails_from(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+fn registration_allowed_emails() -> Vec<String> {
+    registration_allowed_emails_from(std::env::var("REGISTRATION_ALLOWED_EMAILS").ok().as_deref())
+}
+
+fn registration_allowed_for(email: &str, enabled: bool, allowed_emails: &[String]) -> bool {
+    enabled || allowed_emails.contains(&email.trim().to_lowercase())
+}
+
 #[derive(Serialize)]
 struct RegistrationStatusResponse {
     enabled: bool,
 }
 
+// 許可リストがあるときは、アプリの登録フォームを開いておく必要がある（閉じていると許可されたアドレスでも入力できない）。
+// 許可リスト外のアドレスは /auth/register 側で拒否する。
 async fn get_registration_status() -> Json<RegistrationStatusResponse> {
-    Json(RegistrationStatusResponse { enabled: is_user_registration_enabled() })
+    Json(RegistrationStatusResponse {
+        enabled: is_user_registration_enabled() || !registration_allowed_emails().is_empty(),
+    })
 }
 
 #[cfg(test)]
 mod registration_toggle_tests {
-    use super::registration_enabled_from;
+    use super::{registration_allowed_emails_from, registration_allowed_for, registration_enabled_from};
+
+    #[test]
+    fn allowed_emails_are_trimmed_lowercased_and_skip_blanks() {
+        assert_eq!(
+            registration_allowed_emails_from(Some(" Foo+test1@Example.com , ,bar@example.com,")),
+            vec!["foo+test1@example.com".to_string(), "bar@example.com".to_string()]
+        );
+        assert!(registration_allowed_emails_from(None).is_empty());
+        assert!(registration_allowed_emails_from(Some(" , ")).is_empty());
+    }
+
+    #[test]
+    fn allowlist_admits_only_listed_emails_when_registration_disabled() {
+        let allowed = registration_allowed_emails_from(Some("foo+test1@example.com"));
+        assert!(registration_allowed_for(" FOO+test1@example.com ", false, &allowed));
+        assert!(!registration_allowed_for("someone@example.com", false, &allowed));
+        assert!(!registration_allowed_for("foo@example.com", false, &allowed));
+        assert!(!registration_allowed_for("foo+test1@example.com", false, &[]));
+        assert!(registration_allowed_for("someone@example.com", true, &[]));
+    }
 
     #[test]
     fn enabled_only_for_explicit_truthy_values() {
@@ -2286,8 +2331,9 @@ async fn register(
     println!("[REGISTER] Received registration request for email: {}", payload.email);
 
     // 環境変数で新規ユーザー登録を制御
-    if !is_user_registration_enabled() {
-        println!("[REGISTER] User registration is disabled (ALLOW_USER_REGISTRATION is not enabled)");
+    // REGISTRATION_ALLOWED_EMAILS に含まれるアドレスは、受付停止中でも登録できる（本番テスト用）
+    if !registration_allowed_for(&payload.email, is_user_registration_enabled(), &registration_allowed_emails()) {
+        println!("[REGISTER] User registration is disabled for this email (ALLOW_USER_REGISTRATION off, not in REGISTRATION_ALLOWED_EMAILS)");
         return Err((
             StatusCode::FORBIDDEN,
             Json(ErrorResponse {
