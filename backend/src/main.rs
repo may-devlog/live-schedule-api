@@ -134,6 +134,8 @@ struct VerifyEmailChangeResponse {
     success: bool,
     message: String,
     new_email: Option<String>,
+    // 変更前のアドレス。Web側でログイン中のアカウントと一致するときだけ保存済みのアドレスを更新するために使う
+    old_email: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2468,6 +2470,35 @@ async fn register(
         ));
     }
     
+    // 受付停止中に許可リスト経由で登録する場合、許可リストの照合は大文字小文字を区別しないが、
+    // users.email の一意制約は区別する。表記違いで同じアドレスを何件も作れないよう、正規化して重複を確認する。
+    if !is_user_registration_enabled() {
+        let normalized_email = payload.email.trim().to_lowercase();
+        let (same_address_count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM users WHERE LOWER(TRIM(email)) = ?",
+        )
+        .bind(&normalized_email)
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                }),
+            )
+        })?;
+        if same_address_count > 0 {
+            println!("[REGISTER] Allowlisted address already registered with different casing");
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "このメールアドレスは既に登録されています".to_string(),
+                }),
+            ));
+        }
+    }
+
     println!("[REGISTER] User does not exist, proceeding with registration");
 
     // パスワードをハッシュ化
@@ -3022,6 +3053,8 @@ async fn verify_email_change(
         }
     }
 
+    let old_email = user.email.clone();
+
     // 新しいメールアドレスが設定されているかチェック
     let new_email = user.new_email.ok_or((
         StatusCode::BAD_REQUEST,
@@ -3079,6 +3112,7 @@ async fn verify_email_change(
         success: true,
         message: "メールアドレスの変更が完了しました".to_string(),
         new_email: Some(new_email.clone()),
+        old_email: Some(old_email),
     }))
 }
 

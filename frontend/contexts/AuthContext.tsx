@@ -20,7 +20,7 @@ interface AuthContextType {
   register: (email: string, password: string, shareId: string) => Promise<void>;
   logout: () => Promise<void>;
   changeEmail: (newEmail: string) => Promise<void>;
-  updateEmail: (newEmail: string) => Promise<void>;
+  updateEmail: (newEmail: string, expectedCurrentEmail?: string) => Promise<void>;
   reloadAuth: () => Promise<void>;
 }
 
@@ -215,8 +215,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
   };
 
-  const updateEmail = async (newEmail: string) => {
+  // expectedCurrentEmail を渡したときは、保存済みのアドレスがそれと一致する場合だけ更新する。
+  // 別のアカウントでログイン中のブラウザーで確認リンクを開いても、そのセッションのアドレスを書き換えないため。
+  const updateEmail = async (newEmail: string, expectedCurrentEmail?: string) => {
     try {
+      if (expectedCurrentEmail !== undefined) {
+        const storedEmail = await AsyncStorage.getItem(EMAIL_KEY);
+        if (!storedEmail || storedEmail.trim().toLowerCase() !== expectedCurrentEmail.trim().toLowerCase()) {
+          console.log('[AuthContext] updateEmail skipped: signed-in account does not match the changed account');
+          return;
+        }
+      }
       console.log('[AuthContext] updateEmail called with:', newEmail);
       // メールアドレスをlocalStorageに保存
       await AsyncStorage.setItem(EMAIL_KEY, newEmail);

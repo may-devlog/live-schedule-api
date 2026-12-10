@@ -38,10 +38,11 @@ export default function VerifyEmailChangeScreen() {
           return;
         }
 
-        // 新しいメールアドレスをAuthContextに反映
-        if (data.new_email) {
+        // 新しいメールアドレスをAuthContextに反映（変更したアカウントでログイン中の場合のみ）。
+        // old_email がない古いAPIの応答では、照合できないため更新しない。
+        if (data.new_email && data.old_email) {
           console.log('[VerifyEmailChange] Updating email to:', data.new_email);
-          await updateEmail(data.new_email);
+          await updateEmail(data.new_email, data.old_email);
           // 認証情報を再読み込みして確実に状態を更新
           await reloadAuth();
           console.log('[VerifyEmailChange] Email updated successfully');
