@@ -134,8 +134,6 @@ struct VerifyEmailChangeResponse {
     success: bool,
     message: String,
     new_email: Option<String>,
-    // 変更前のアドレス。Web側でログイン中のアカウントと一致するときだけ保存済みのアドレスを更新するために使う
-    old_email: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2343,6 +2341,15 @@ async fn register(
             }),
         ));
     }
+
+    // 受付停止中に許可リスト経由で登録する場合は、許可リストの照合と同じ規則（前後の空白除去・小文字化）で
+    // 正規化したアドレスを保存する。保存値がそろうため、表記違いの同時登録も users.email の一意制約で1件に絞られる。
+    let via_allowlist = !is_user_registration_enabled();
+    let email_to_store = if via_allowlist {
+        payload.email.trim().to_lowercase()
+    } else {
+        payload.email.clone()
+    };
     
     // バリデーション
     if payload.email.is_empty() || payload.password.is_empty() {
@@ -2448,7 +2455,7 @@ async fn register(
     let existing_user: Option<UserRow> = sqlx::query_as::<_, UserRow>(
         "SELECT id, email, password_hash, email_verified, verification_token, password_reset_token, password_reset_expires, email_change_token, email_change_expires, new_email, share_id, sharing_enabled, created_at, updated_at FROM users WHERE email = ?",
     )
-    .bind(&payload.email)
+    .bind(&email_to_store)
     .fetch_optional(&pool)
     .await
     .map_err(|_| {
@@ -2472,12 +2479,11 @@ async fn register(
     
     // 受付停止中に許可リスト経由で登録する場合、許可リストの照合は大文字小文字を区別しないが、
     // users.email の一意制約は区別する。表記違いで同じアドレスを何件も作れないよう、正規化して重複を確認する。
-    if !is_user_registration_enabled() {
-        let normalized_email = payload.email.trim().to_lowercase();
+    if via_allowlist {
         let (same_address_count,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM users WHERE LOWER(TRIM(email)) = ?",
         )
-        .bind(&normalized_email)
+        .bind(&email_to_store)
         .fetch_one(&pool)
         .await
         .map_err(|_| {
@@ -2524,7 +2530,7 @@ async fn register(
     let _result = sqlx::query(
         "INSERT INTO users (email, password_hash, email_verified, verification_token, share_id, sharing_enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?, 0, ?, ?)",
     )
-    .bind(&payload.email)
+    .bind(&email_to_store)
     .bind(&password_hash)
     .bind(&verification_token)
     .bind(&share_id)
@@ -2534,6 +2540,17 @@ async fn register(
     .await
     .map_err(|e| {
         println!("[REGISTER] Failed to insert user: {:?}", e);
+        // 同じアドレスの同時登録で一意制約に当たった場合は、通常の重複時と同じ 409 を返す
+        if let sqlx::Error::Database(db_err) = &e {
+            if db_err.message().contains("UNIQUE constraint") && db_err.message().contains("users.email") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        error: "このメールアドレスは既に登録されています".to_string(),
+                    }),
+                );
+            }
+        }
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
@@ -2545,12 +2562,12 @@ async fn register(
 
     // メール送信
     println!("[REGISTER] Sending verification email...");
-    send_verification_email(&payload.email, &verification_token).await;
+    send_verification_email(&email_to_store, &verification_token).await;
     println!("[REGISTER] Verification email sent");
 
     let response = AuthResponse {
         token: None, // メール未確認のためトークンは発行しない
-        email: payload.email.clone(),
+        email: email_to_store.clone(),
         email_verified: false,
     };
     println!("[REGISTER] Returning success response");
@@ -3053,8 +3070,6 @@ async fn verify_email_change(
         }
     }
 
-    let old_email = user.email.clone();
-
     // 新しいメールアドレスが設定されているかチェック
     let new_email = user.new_email.ok_or((
         StatusCode::BAD_REQUEST,
@@ -3112,7 +3127,6 @@ async fn verify_email_change(
         success: true,
         message: "メールアドレスの変更が完了しました".to_string(),
         new_email: Some(new_email.clone()),
-        old_email: Some(old_email),
     }))
 }
 

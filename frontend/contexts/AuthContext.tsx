@@ -20,8 +20,9 @@ interface AuthContextType {
   register: (email: string, password: string, shareId: string) => Promise<void>;
   logout: () => Promise<void>;
   changeEmail: (newEmail: string) => Promise<void>;
-  updateEmail: (newEmail: string, expectedCurrentEmail?: string) => Promise<void>;
+  updateEmail: (newEmail: string) => Promise<void>;
   reloadAuth: () => Promise<void>;
+  refreshEmailFromServer: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -215,17 +216,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
   };
 
-  // expectedCurrentEmail を渡したときは、保存済みのアドレスがそれと一致する場合だけ更新する。
-  // 別のアカウントでログイン中のブラウザーで確認リンクを開いても、そのセッションのアドレスを書き換えないため。
-  const updateEmail = async (newEmail: string, expectedCurrentEmail?: string) => {
+  const updateEmail = async (newEmail: string) => {
     try {
-      if (expectedCurrentEmail !== undefined) {
-        const storedEmail = await AsyncStorage.getItem(EMAIL_KEY);
-        if (!storedEmail || storedEmail.trim().toLowerCase() !== expectedCurrentEmail.trim().toLowerCase()) {
-          console.log('[AuthContext] updateEmail skipped: signed-in account does not match the changed account');
-          return;
-        }
-      }
       console.log('[AuthContext] updateEmail called with:', newEmail);
       // メールアドレスをlocalStorageに保存
       await AsyncStorage.setItem(EMAIL_KEY, newEmail);
@@ -240,6 +232,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await loadAuth();
   };
 
+  // ログイン中のJWTに対応するアカウントのメールアドレスをAPIから取り直して保存する。
+  // 確認リンクの応答値をそのまま保存すると、別アカウントでログイン中のブラウザーや、
+  // 別端末で先に変更済みの古い保存値を持つブラウザーで、表示がずれるため。
+  const refreshEmailFromServer = async () => {
+    try {
+      const savedToken = await getSecureItemWithMigration(TOKEN_KEY);
+      if (!savedToken) return;
+      const res = await fetch(`${API_BASE}/auth/profile`, {
+        headers: { Authorization: `Bearer ${savedToken}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (typeof data?.email === 'string' && data.email) {
+        await AsyncStorage.setItem(EMAIL_KEY, data.email);
+        setEmail(data.email);
+      }
+    } catch (error) {
+      console.error('Failed to refresh email:', error);
+    }
+  };
+
   const value: AuthContextType = {
     token,
     email,
@@ -251,6 +264,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     changeEmail,
     updateEmail,
     reloadAuth,
+    refreshEmailFromServer,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

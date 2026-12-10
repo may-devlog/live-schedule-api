@@ -11,7 +11,7 @@ export default function VerifyEmailChangeScreen() {
   const { colors } = useTheme();
   const styles = getStyles(colors);
   const { token } = useLocalSearchParams<{ token?: string }>();
-  const { updateEmail, reloadAuth } = useAuth();
+  const { refreshEmailFromServer } = useAuth();
   const [status, setStatus] = useState<'loading' | 'success' | 'error'>('loading');
   const [message, setMessage] = useState('');
 
@@ -38,15 +38,9 @@ export default function VerifyEmailChangeScreen() {
           return;
         }
 
-        // 新しいメールアドレスをAuthContextに反映（変更したアカウントでログイン中の場合のみ）。
-        // old_email がない古いAPIの応答では、照合できないため更新しない。
-        if (data.new_email && data.old_email) {
-          console.log('[VerifyEmailChange] Updating email to:', data.new_email);
-          await updateEmail(data.new_email, data.old_email);
-          // 認証情報を再読み込みして確実に状態を更新
-          await reloadAuth();
-          console.log('[VerifyEmailChange] Email updated successfully');
-        }
+        // 応答の new_email はそのまま保存せず、ログイン中のアカウントの最新アドレスをAPIから取り直す。
+        // 別アカウントでログイン中のブラウザーで開いても、そのアカウント自身のアドレスが保たれる。
+        await refreshEmailFromServer();
 
         setStatus('success');
         setMessage(data.message || 'メールアドレスの変更が完了しました');
