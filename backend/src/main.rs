@@ -760,15 +760,8 @@ async fn send_verification_email(email: &str, token: &str) -> bool {
                 true
             }
             Err(e) => {
+                // 確認URLはログに出さない（ログを見られる人がそのリンクで確認を完了できてしまうため）
                 eprintln!("[EMAIL] Failed to send verification email to {}: {:?}", email, e);
-                // フォールバック: コンソールに出力
-                println!("=== メール送信（フォールバック） ===");
-                println!("宛先: {}", email);
-                println!("件名: メールアドレスの確認");
-                println!("本文:");
-                println!("以下のURLをクリックしてメールアドレスを確認してください:");
-                println!("{}", verification_url);
-                println!("===========================");
                 false
             }
         }
@@ -2742,7 +2735,7 @@ struct ResendVerificationRequest {
 
 // POST /auth/resend-verification - 確認メールの再送
 // 登録の有無や確認済みかどうかが第三者に分からないよう、送らない場合も同じ成功応答を返す。
-// 送信サービスが拒否したときだけエラーを返す（未確認のアカウントがあることは分かるが、利用者が再試行できることを優先する）。
+// メールの送信は応答と切り離して裏で行い、送信の成否や所要時間が応答に表れないようにする（失敗はログに残す）。
 async fn resend_verification_email(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
@@ -2760,7 +2753,7 @@ async fn resend_verification_email(
     let generic_ok = || {
         Json(VerifyEmailResponse {
             success: true,
-            message: "未確認のアカウントがある場合は、確認メールを再送しました".to_string(),
+            message: "未確認のアカウントがある場合は、確認メールを再送しました。届かない場合は、しばらくしてからもう一度お試しください".to_string(),
         })
     };
 
@@ -2772,8 +2765,8 @@ async fn resend_verification_email(
         ));
     }
 
-    let row: Option<(i64, String, i32, Option<String>)> = sqlx::query_as(
-        "SELECT id, email, email_verified, verification_sent_at FROM users WHERE email = ?",
+    let row: Option<(i64, String, i32, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, email, email_verified, verification_sent_at, verification_token, verification_expires FROM users WHERE email = ?",
     )
     .bind(email)
     .fetch_optional(&pool)
@@ -2785,7 +2778,7 @@ async fn resend_verification_email(
         )
     })?;
 
-    let Some((user_id, stored_email, email_verified, sent_at)) = row else {
+    let Some((user_id, stored_email, email_verified, sent_at, previous_token, previous_expires)) = row else {
         return Ok(generic_ok());
     };
     if email_verified != 0 || !verification_resend_allowed(sent_at.as_deref(), Utc::now()) {
@@ -2816,16 +2809,23 @@ async fn resend_verification_email(
         return Ok(generic_ok());
     }
 
-    if !send_verification_email(&stored_email, &token).await {
-        // 送れなかった場合は、待たずに再試行できるよう送信時刻の記録を消す（リンクの期限は残す）
-        clear_verification_send_record(&pool, &token).await;
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            Json(ErrorResponse {
-                error: "確認メールを送信できませんでした。時間をおいて再度お試しください".to_string(),
-            }),
-        ));
-    }
+    tokio::spawn(async move {
+        if !send_verification_email(&stored_email, &token).await {
+            // 届かなかった新しいリンクの代わりに、前のリンクと期限に戻す。送信時刻は消して、待たずに再試行できるようにする。
+            // この送信のトークンがまだ現行の場合だけ戻し、その間に発行された別のリンクには触れない
+            match sqlx::query("UPDATE users SET verification_token = ?, verification_expires = ?, verification_sent_at = NULL WHERE id = ? AND email_verified = 0 AND verification_token = ?")
+                .bind(&previous_token)
+                .bind(&previous_expires)
+                .bind(user_id)
+                .bind(&token)
+                .execute(&pool)
+                .await
+            {
+                Ok(_) => eprintln!("[EMAIL] Resend failed for user {}; restored the previous verification link", user_id),
+                Err(e) => eprintln!("[EMAIL] Resend failed for user {} and the previous link could not be restored: {:?}", user_id, e),
+            }
+        }
+    });
 
     Ok(generic_ok())
 }
@@ -9691,6 +9691,10 @@ async fn init_db(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN verification_sent_at TEXT")
         .execute(pool)
         .await;
+    // 上の追加は「既に列がある」以外の失敗も無視するので、メール確認に使う列が揃っていることをここで確かめ、なければ起動を止める
+    sqlx::query("SELECT verification_expires, verification_sent_at FROM users LIMIT 0")
+        .execute(pool)
+        .await?;
 
     // 既存のusersテーブルにshare_idとsharing_enabledカラムを追加（マイグレーション）
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN share_id TEXT UNIQUE")
