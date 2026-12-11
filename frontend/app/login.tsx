@@ -14,6 +14,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { IconEye, IconEyeOff } from '@/components/FeatherSvgIcons';
 import { AuthHeader, BrandMark, PublicFooter } from '@/components/GenBGTBrand';
 import { useTheme, type ThemeColors } from '@/contexts/ThemeContext';
+import { ResendVerificationButton } from '@/components/ResendVerificationButton';
 
 export default function LoginScreen() {
   const { colors } = useTheme();
@@ -23,6 +24,8 @@ export default function LoginScreen() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // メール未確認でログインしようとしたアドレス。確認メールの再送ボタンを出すために使う
+  const [unverifiedEmail, setUnverifiedEmail] = useState<string | null>(null);
   const { login } = useAuth();
   const router = useRouter();
 
@@ -38,9 +41,11 @@ export default function LoginScreen() {
     try {
       setLoading(true);
       setError(null);
+      setUnverifiedEmail(null);
       const result = await login(normalizedEmail, normalizedPassword);
       if (!result.email_verified) {
-        setError('メールアドレスの確認が完了していません。登録時に送信されたメールを確認してください。');
+        setError('メールアドレスの確認が完了していません。登録時に送信されたメールを確認してください。メールが見つからない場合やリンクの期限が切れた場合は、確認メールを再送できます。');
+        setUnverifiedEmail(result.email || normalizedEmail);
         setLoading(false);
         return;
       }
@@ -104,6 +109,11 @@ export default function LoginScreen() {
             </TouchableOpacity>
 
             {!!error && <View style={styles.errorBox}><Text style={styles.errorText}>{error}</Text></View>}
+            {!!unverifiedEmail && (
+              <View style={styles.resendWrap}>
+                <ResendVerificationButton email={unverifiedEmail} />
+              </View>
+            )}
 
             <TouchableOpacity style={[styles.loginButton, loading && styles.buttonDisabled]} onPress={handleSubmit} disabled={loading}>
               {loading ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.loginButtonText}>ログイン</Text>}
@@ -140,6 +150,7 @@ const getStyles = (colors: ThemeColors) => StyleSheet.create({
   forgotButton: { alignSelf: 'flex-end', paddingVertical: 10 },
   linkText: { color: colors.accent, fontSize: 13, fontWeight: '600' },
   errorBox: { backgroundColor: '#FEF2F2', borderRadius: 8, padding: 11, marginBottom: 12 },
+  resendWrap: { marginBottom: 12 },
   errorText: { color: '#C2414B', fontSize: 13, lineHeight: 18 },
   loginButton: { height: 50, backgroundColor: colors.accent, borderRadius: 10, alignItems: 'center', justifyContent: 'center', marginTop: 2 },
   buttonDisabled: { opacity: 0.6 },

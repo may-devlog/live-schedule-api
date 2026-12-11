@@ -9,6 +9,8 @@ interface AuthResponse {
   token: string | null;
   email: string;
   email_verified: boolean;
+  // 新規登録時のみ返る: 確認メールの送信要求が受け付けられたか
+  verification_email_sent?: boolean;
 }
 
 interface AuthContextType {
@@ -17,7 +19,8 @@ interface AuthContextType {
   isLoading: boolean;
   isAuthenticated: boolean;
   login: (email: string, password: string) => Promise<AuthResponse>;
-  register: (email: string, password: string, shareId: string) => Promise<void>;
+  register: (email: string, password: string, shareId: string) => Promise<AuthResponse>;
+  resendVerificationEmail: (email: string) => Promise<string>;
   logout: () => Promise<void>;
   changeEmail: (newEmail: string) => Promise<void>;
   updateEmail: (newEmail: string) => Promise<void>;
@@ -93,7 +96,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  const register = async (email: string, password: string, shareId: string) => {
+  const register = async (email: string, password: string, shareId: string): Promise<AuthResponse> => {
     try {
       console.log('[AuthContext] Registering user with email:', email, 'shareId:', shareId);
       console.log('[AuthContext] API_BASE:', API_BASE);
@@ -129,6 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const data: AuthResponse = JSON.parse(responseText);
       console.log('[AuthContext] Registration successful:', data);
       // トークンは保存しない
+      return data;
     } catch (error: any) {
       console.error('[AuthContext] Registration exception:', error);
       console.error('[AuthContext] Error type:', error.constructor.name);
@@ -228,6 +232,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  // 確認メールを再送する。成功時は表示用のメッセージを返し、失敗時は例外を投げる
+  const resendVerificationEmail = async (targetEmail: string): Promise<string> => {
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}/auth/resend-verification`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: targetEmail.trim() }),
+      });
+    } catch {
+      throw new Error('サーバーに接続できません。通信環境を確認して、もう一度お試しください。');
+    }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || '確認メールを再送できませんでした');
+    }
+    return data?.message || '確認メールを再送しました';
+  };
+
   const reloadAuth = async () => {
     await loadAuth();
   };
@@ -268,6 +291,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     isAuthenticated: !!token,
     login,
     register,
+    resendVerificationEmail,
     logout,
     changeEmail,
     updateEmail,
