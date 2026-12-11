@@ -250,6 +250,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const currentToken = await getSecureItemWithMigration(TOKEN_KEY);
       if (currentToken !== savedToken) return true;
       await AsyncStorage.setItem(EMAIL_KEY, data.email);
+      // アドレスを取得したのと同じセッションのトークンもあわせて反映し、
+      // この画面の認証状態（トークンとアドレスの組み合わせ）を保存済みのセッションにそろえる
+      setToken(savedToken);
       setEmail(data.email);
       return true;
     } catch (error) {
