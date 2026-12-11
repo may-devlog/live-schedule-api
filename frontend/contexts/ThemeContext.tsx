@@ -1,5 +1,5 @@
 // contexts/ThemeContext.tsx - 外観設定（Scheme: Light/Dark、Accent Color）
-import React, { createContext, useCallback, useContext, useEffect, useState, ReactNode } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState, ReactNode } from 'react';
 import { useColorScheme } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useAuth } from './AuthContext';
@@ -178,36 +178,59 @@ interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const { isAuthenticated, email } = useAuth();
+  const { isAuthenticated, email, token } = useAuth();
+  // 外観を読み込んだセッションのトークン。アカウントが切り替わったかの判定に使う
+  const sessionTokenRef = useRef<string | null>(null);
   // 未ログイン（共有ページ・ログイン前ページ）は、閲覧者の端末側の外観設定に追従する
   const systemScheme = useColorScheme();
   const [scheme, setSchemeState] = useState<SchemeKey>(DEFAULT_SCHEME);
   const [accent, setAccentState] = useState<AccentKey>(DEFAULT_ACCENT);
   const [loading, setLoading] = useState(false);
 
-  // サーバーへの問い合わせが完了する前に、端末に保存済みの前回値があれば先に反映する
+  // 未ログイン時は、ログイン中だったアカウントの外観を引き継がず既定の配色に戻す
   useEffect(() => {
-    if (!isAuthenticated || !email) return;
-    AsyncStorage.getItem(`${THEME_CACHE_KEY_PREFIX}${email}`)
-      .then((cached) => {
-        if (!cached) return;
-        const parsed = JSON.parse(cached) as { scheme?: SchemeKey; accent?: AccentKey };
-        if (parsed.scheme) setSchemeState(parsed.scheme);
-        if (parsed.accent) setAccentState(parsed.accent);
-      })
-      .catch(() => undefined);
-  }, [isAuthenticated, email]);
+    if (isAuthenticated) return;
+    sessionTokenRef.current = null;
+    setSchemeState(systemScheme === 'dark' ? 'dark' : 'light');
+    setAccentState(DEFAULT_ACCENT);
+    setLoading(false);
+  }, [isAuthenticated, systemScheme]);
 
+  // ログイン中のアカウントの外観を、端末のキャッシュ→サーバーの順に反映する。
+  // ログアウトやアカウント切替の後に、前のアカウント向けの読み込みが遅れて完了しても
+  // 反映しないよう、切り替わった時点で古い処理の結果は捨てる
   useEffect(() => {
-    if (!isAuthenticated) {
-      setSchemeState(systemScheme === 'dark' ? 'dark' : 'light');
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    let serverApplied = false;
+
+    // 別アカウントに切り替わった直後に前のアカウントの外観が残らないよう、いったん既定値に戻す。
+    // 同じセッション（トークンが同じ）のままメールアドレスだけ変わった場合は、同じアカウントなので戻さない
+    if (sessionTokenRef.current !== token) {
+      sessionTokenRef.current = token;
+      setSchemeState(DEFAULT_SCHEME);
       setAccentState(DEFAULT_ACCENT);
-      return;
     }
+
+    if (email) {
+      AsyncStorage.getItem(`${THEME_CACHE_KEY_PREFIX}${email}`)
+        .then((cached) => {
+          // サーバーの値を反映済みなら、古いかもしれないキャッシュで上書きしない
+          if (cancelled || serverApplied || !cached) return;
+          const parsed = JSON.parse(cached) as { scheme?: SchemeKey; accent?: AccentKey };
+          if (parsed.scheme) setSchemeState(parsed.scheme);
+          if (parsed.accent) setAccentState(parsed.accent);
+        })
+        .catch(() => undefined);
+    }
+
     setLoading(true);
     authenticatedFetch(getApiUrl('/theme-settings'))
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (cancelled) return;
+        // 設定を取得できなかった応答（500など）では、キャッシュの値を使えるよう無効にしない
+        if (data?.scheme || data?.accent) serverApplied = true;
         if (data?.scheme) setSchemeState(data.scheme);
         if (data?.accent) setAccentState(data.accent);
         if (email && data && (data.scheme || data.accent)) {
@@ -218,8 +241,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         }
       })
       .catch(() => undefined)
-      .finally(() => setLoading(false));
-  }, [isAuthenticated, systemScheme, email]);
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, email, token]);
 
   const persist = useCallback(async (next: { scheme: SchemeKey; accent: AccentKey }) => {
     const res = await authenticatedFetch(getApiUrl('/theme-settings'), {
