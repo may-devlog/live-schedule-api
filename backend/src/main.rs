@@ -730,8 +730,9 @@ fn get_email_from() -> String {
 
 // メール送信（開発環境ではコンソールに出力、本番環境ではResendを使用）
 async fn send_verification_email(email: &str, token: &str) {
-    let base_url = get_base_url();
-    let verification_url = format!("{}/verify-email?token={}", base_url, urlencoding::encode(token));
+    // 確認ページはフロントエンド側（/verify-email）にあるため、APIのBASE_URLではなくFRONTEND_URLを使う
+    let frontend_url = get_frontend_url();
+    let verification_url = format!("{}/verify-email?token={}", frontend_url.trim_end_matches('/'), urlencoding::encode(token));
     
     // 環境変数からResend APIキーを取得
     if let Ok(api_key) = std::env::var("RESEND_API_KEY") {
@@ -996,8 +997,9 @@ async fn send_expo_push_notifications(
 }
 
 async fn send_email_change_verification_email(new_email: &str, token: &str) {
-    let base_url = get_base_url();
-    let verification_url = format!("{}/verify-email-change?token={}", base_url, urlencoding::encode(token));
+    // 確認ページはフロントエンド側（/verify-email-change）にあるため、FRONTEND_URLを使う
+    let frontend_url = get_frontend_url();
+    let verification_url = format!("{}/verify-email-change?token={}", frontend_url.trim_end_matches('/'), urlencoding::encode(token));
     
     // 環境変数からResend APIキーを取得
     if let Ok(api_key) = std::env::var("RESEND_API_KEY") {
@@ -2151,18 +2153,61 @@ fn is_user_registration_enabled() -> bool {
     registration_enabled_from(std::env::var("ALLOW_USER_REGISTRATION").ok().as_deref())
 }
 
+// 登録を一般公開する前の本番テスト用。REGISTRATION_ALLOWED_EMAILS にカンマ区切りで書いたアドレスだけは、
+// ALLOW_USER_REGISTRATION が無効でも登録できる。比較は前後の空白を除き、大文字小文字を区別しない。
+fn registration_allowed_emails_from(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or("")
+        .split(',')
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+fn registration_allowed_emails() -> Vec<String> {
+    registration_allowed_emails_from(std::env::var("REGISTRATION_ALLOWED_EMAILS").ok().as_deref())
+}
+
+fn registration_allowed_for(email: &str, enabled: bool, allowed_emails: &[String]) -> bool {
+    enabled || allowed_emails.contains(&email.trim().to_lowercase())
+}
+
 #[derive(Serialize)]
 struct RegistrationStatusResponse {
     enabled: bool,
 }
 
+// 許可リストがあるときは、アプリの登録フォームを開いておく必要がある（閉じていると許可されたアドレスでも入力できない）。
+// 許可リスト外のアドレスは /auth/register 側で拒否する。
 async fn get_registration_status() -> Json<RegistrationStatusResponse> {
-    Json(RegistrationStatusResponse { enabled: is_user_registration_enabled() })
+    Json(RegistrationStatusResponse {
+        enabled: is_user_registration_enabled() || !registration_allowed_emails().is_empty(),
+    })
 }
 
 #[cfg(test)]
 mod registration_toggle_tests {
-    use super::registration_enabled_from;
+    use super::{registration_allowed_emails_from, registration_allowed_for, registration_enabled_from};
+
+    #[test]
+    fn allowed_emails_are_trimmed_lowercased_and_skip_blanks() {
+        assert_eq!(
+            registration_allowed_emails_from(Some(" Foo+test1@Example.com , ,bar@example.com,")),
+            vec!["foo+test1@example.com".to_string(), "bar@example.com".to_string()]
+        );
+        assert!(registration_allowed_emails_from(None).is_empty());
+        assert!(registration_allowed_emails_from(Some(" , ")).is_empty());
+    }
+
+    #[test]
+    fn allowlist_admits_only_listed_emails_when_registration_disabled() {
+        let allowed = registration_allowed_emails_from(Some("foo+test1@example.com"));
+        assert!(registration_allowed_for(" FOO+test1@example.com ", false, &allowed));
+        assert!(!registration_allowed_for("someone@example.com", false, &allowed));
+        assert!(!registration_allowed_for("foo@example.com", false, &allowed));
+        assert!(!registration_allowed_for("foo+test1@example.com", false, &[]));
+        assert!(registration_allowed_for("someone@example.com", true, &[]));
+    }
 
     #[test]
     fn enabled_only_for_explicit_truthy_values() {
@@ -2286,8 +2331,9 @@ async fn register(
     println!("[REGISTER] Received registration request for email: {}", payload.email);
 
     // 環境変数で新規ユーザー登録を制御
-    if !is_user_registration_enabled() {
-        println!("[REGISTER] User registration is disabled (ALLOW_USER_REGISTRATION is not enabled)");
+    // REGISTRATION_ALLOWED_EMAILS に含まれるアドレスは、受付停止中でも登録できる（本番テスト用）
+    if !registration_allowed_for(&payload.email, is_user_registration_enabled(), &registration_allowed_emails()) {
+        println!("[REGISTER] User registration is disabled for this email (ALLOW_USER_REGISTRATION off, not in REGISTRATION_ALLOWED_EMAILS)");
         return Err((
             StatusCode::FORBIDDEN,
             Json(ErrorResponse {
@@ -2295,6 +2341,15 @@ async fn register(
             }),
         ));
     }
+
+    // 受付停止中に許可リスト経由で登録する場合は、許可リストの照合と同じ規則（前後の空白除去・小文字化）で
+    // 正規化したアドレスを保存する。保存値がそろうため、表記違いの同時登録も users.email の一意制約で1件に絞られる。
+    let via_allowlist = !is_user_registration_enabled();
+    let email_to_store = if via_allowlist {
+        payload.email.trim().to_lowercase()
+    } else {
+        payload.email.clone()
+    };
     
     // バリデーション
     if payload.email.is_empty() || payload.password.is_empty() {
@@ -2400,7 +2455,7 @@ async fn register(
     let existing_user: Option<UserRow> = sqlx::query_as::<_, UserRow>(
         "SELECT id, email, password_hash, email_verified, verification_token, password_reset_token, password_reset_expires, email_change_token, email_change_expires, new_email, share_id, sharing_enabled, created_at, updated_at FROM users WHERE email = ?",
     )
-    .bind(&payload.email)
+    .bind(&email_to_store)
     .fetch_optional(&pool)
     .await
     .map_err(|_| {
@@ -2422,6 +2477,34 @@ async fn register(
         ));
     }
     
+    // 受付停止中に許可リスト経由で登録する場合、許可リストの照合は大文字小文字を区別しないが、
+    // users.email の一意制約は区別する。表記違いで同じアドレスを何件も作れないよう、正規化して重複を確認する。
+    if via_allowlist {
+        let (same_address_count,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM users WHERE LOWER(TRIM(email)) = ?",
+        )
+        .bind(&email_to_store)
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                }),
+            )
+        })?;
+        if same_address_count > 0 {
+            println!("[REGISTER] Allowlisted address already registered with different casing");
+            return Err((
+                StatusCode::CONFLICT,
+                Json(ErrorResponse {
+                    error: "このメールアドレスは既に登録されています".to_string(),
+                }),
+            ));
+        }
+    }
+
     println!("[REGISTER] User does not exist, proceeding with registration");
 
     // パスワードをハッシュ化
@@ -2447,7 +2530,7 @@ async fn register(
     let _result = sqlx::query(
         "INSERT INTO users (email, password_hash, email_verified, verification_token, share_id, sharing_enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?, 0, ?, ?)",
     )
-    .bind(&payload.email)
+    .bind(&email_to_store)
     .bind(&password_hash)
     .bind(&verification_token)
     .bind(&share_id)
@@ -2457,6 +2540,17 @@ async fn register(
     .await
     .map_err(|e| {
         println!("[REGISTER] Failed to insert user: {:?}", e);
+        // 同じアドレスの同時登録で一意制約に当たった場合は、通常の重複時と同じ 409 を返す
+        if let sqlx::Error::Database(db_err) = &e {
+            if db_err.message().contains("UNIQUE constraint") && db_err.message().contains("users.email") {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(ErrorResponse {
+                        error: "このメールアドレスは既に登録されています".to_string(),
+                    }),
+                );
+            }
+        }
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse {
@@ -2468,12 +2562,12 @@ async fn register(
 
     // メール送信
     println!("[REGISTER] Sending verification email...");
-    send_verification_email(&payload.email, &verification_token).await;
+    send_verification_email(&email_to_store, &verification_token).await;
     println!("[REGISTER] Verification email sent");
 
     let response = AuthResponse {
         token: None, // メール未確認のためトークンは発行しない
-        email: payload.email.clone(),
+        email: email_to_store.clone(),
         email_verified: false,
     };
     println!("[REGISTER] Returning success response");

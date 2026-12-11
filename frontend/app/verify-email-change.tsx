@@ -11,7 +11,7 @@ export default function VerifyEmailChangeScreen() {
   const { colors } = useTheme();
   const styles = getStyles(colors);
   const { token } = useLocalSearchParams<{ token?: string }>();
-  const { updateEmail, reloadAuth } = useAuth();
+  const { refreshEmailFromServer } = useAuth();
   const [status, setStatus] = useState<'loading' | 'success' | 'error'>('loading');
   const [message, setMessage] = useState('');
 
@@ -38,17 +38,18 @@ export default function VerifyEmailChangeScreen() {
           return;
         }
 
-        // 新しいメールアドレスをAuthContextに反映
-        if (data.new_email) {
-          console.log('[VerifyEmailChange] Updating email to:', data.new_email);
-          await updateEmail(data.new_email);
-          // 認証情報を再読み込みして確実に状態を更新
-          await reloadAuth();
-          console.log('[VerifyEmailChange] Email updated successfully');
-        }
+        // 応答の new_email はそのまま保存せず、ログイン中のアカウントの最新アドレスをAPIから取り直す。
+        // 別アカウントでログイン中のブラウザーで開いても、そのアカウント自身のアドレスが保たれる。
+        // 変更自体は確定済みなので成功表示にするが、取り直しに失敗したときは表示が古い可能性を案内する。
+        const synced = await refreshEmailFromServer();
 
         setStatus('success');
-        setMessage(data.message || 'メールアドレスの変更が完了しました');
+        const baseMessage = data.message || 'メールアドレスの変更が完了しました';
+        setMessage(
+          synced
+            ? baseMessage
+            : `${baseMessage}\nアプリに表示されるメールアドレスが古いままの場合は、新しいメールアドレスでログインし直してください。`
+        );
       } catch (error: any) {
         setStatus('error');
         setMessage(error.message || 'メールアドレス変更に失敗しました');
