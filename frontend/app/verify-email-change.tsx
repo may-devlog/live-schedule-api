@@ -40,10 +40,16 @@ export default function VerifyEmailChangeScreen() {
 
         // 応答の new_email はそのまま保存せず、ログイン中のアカウントの最新アドレスをAPIから取り直す。
         // 別アカウントでログイン中のブラウザーで開いても、そのアカウント自身のアドレスが保たれる。
-        await refreshEmailFromServer();
+        // 変更自体は確定済みなので成功表示にするが、取り直しに失敗したときは表示が古い可能性を案内する。
+        const synced = await refreshEmailFromServer();
 
         setStatus('success');
-        setMessage(data.message || 'メールアドレスの変更が完了しました');
+        const baseMessage = data.message || 'メールアドレスの変更が完了しました';
+        setMessage(
+          synced
+            ? baseMessage
+            : `${baseMessage}\nアプリに表示されるメールアドレスが古いままの場合は、新しいメールアドレスでログインし直してください。`
+        );
       } catch (error: any) {
         setStatus('error');
         setMessage(error.message || 'メールアドレス変更に失敗しました');

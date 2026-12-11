@@ -22,7 +22,7 @@ interface AuthContextType {
   changeEmail: (newEmail: string) => Promise<void>;
   updateEmail: (newEmail: string) => Promise<void>;
   reloadAuth: () => Promise<void>;
-  refreshEmailFromServer: () => Promise<void>;
+  refreshEmailFromServer: () => Promise<boolean>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -235,21 +235,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // ログイン中のJWTに対応するアカウントのメールアドレスをAPIから取り直して保存する。
   // 確認リンクの応答値をそのまま保存すると、別アカウントでログイン中のブラウザーや、
   // 別端末で先に変更済みの古い保存値を持つブラウザーで、表示がずれるため。
-  const refreshEmailFromServer = async () => {
+  // 戻り値: 取り直しが不要だった、または保存できたときは true。通信やAPIの失敗で取り直せなかったときは false。
+  const refreshEmailFromServer = async (): Promise<boolean> => {
     try {
       const savedToken = await getSecureItemWithMigration(TOKEN_KEY);
-      if (!savedToken) return;
+      if (!savedToken) return true;
       const res = await fetch(`${API_BASE}/auth/profile`, {
         headers: { Authorization: `Bearer ${savedToken}` },
       });
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const data = await res.json();
-      if (typeof data?.email === 'string' && data.email) {
-        await AsyncStorage.setItem(EMAIL_KEY, data.email);
-        setEmail(data.email);
-      }
+      if (typeof data?.email !== 'string' || !data.email) return false;
+      // 取得中にログアウトや別アカウントでのログインがあった場合は、前のセッションのアドレスを書き戻さない
+      const currentToken = await getSecureItemWithMigration(TOKEN_KEY);
+      if (currentToken !== savedToken) return true;
+      await AsyncStorage.setItem(EMAIL_KEY, data.email);
+      setEmail(data.email);
+      return true;
     } catch (error) {
       console.error('Failed to refresh email:', error);
+      return false;
     }
   };
 
