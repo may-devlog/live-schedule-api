@@ -156,10 +156,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         removeSecureItem(TOKEN_KEY),
         AsyncStorage.removeItem(EMAIL_KEY),
       ]);
-      setToken(null);
-      setEmail(null);
     } catch (error) {
       console.error('Failed to logout:', error);
+    } finally {
+      // 端末からの削除に失敗しても、画面上はログアウト状態にする（ログイン画面なのに
+      // 前のアカウントの状態や外観が残ったままにならないようにするため）
+      setToken(null);
+      setEmail(null);
     }
   };
 

@@ -185,29 +185,44 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [accent, setAccentState] = useState<AccentKey>(DEFAULT_ACCENT);
   const [loading, setLoading] = useState(false);
 
-  // サーバーへの問い合わせが完了する前に、端末に保存済みの前回値があれば先に反映する
+  // 未ログイン時は、ログイン中だったアカウントの外観を引き継がず既定の配色に戻す
   useEffect(() => {
-    if (!isAuthenticated || !email) return;
-    AsyncStorage.getItem(`${THEME_CACHE_KEY_PREFIX}${email}`)
-      .then((cached) => {
-        if (!cached) return;
-        const parsed = JSON.parse(cached) as { scheme?: SchemeKey; accent?: AccentKey };
-        if (parsed.scheme) setSchemeState(parsed.scheme);
-        if (parsed.accent) setAccentState(parsed.accent);
-      })
-      .catch(() => undefined);
-  }, [isAuthenticated, email]);
+    if (isAuthenticated) return;
+    setSchemeState(systemScheme === 'dark' ? 'dark' : 'light');
+    setAccentState(DEFAULT_ACCENT);
+    setLoading(false);
+  }, [isAuthenticated, systemScheme]);
 
+  // ログイン中のアカウントの外観を、端末のキャッシュ→サーバーの順に反映する。
+  // ログアウトやアカウント切替の後に、前のアカウント向けの読み込みが遅れて完了しても
+  // 反映しないよう、切り替わった時点で古い処理の結果は捨てる
   useEffect(() => {
-    if (!isAuthenticated) {
-      setSchemeState(systemScheme === 'dark' ? 'dark' : 'light');
-      setAccentState(DEFAULT_ACCENT);
-      return;
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    let serverApplied = false;
+
+    // 別アカウントに切り替わった直後に前のアカウントの外観が残らないよう、いったん既定値に戻す
+    setSchemeState(DEFAULT_SCHEME);
+    setAccentState(DEFAULT_ACCENT);
+
+    if (email) {
+      AsyncStorage.getItem(`${THEME_CACHE_KEY_PREFIX}${email}`)
+        .then((cached) => {
+          // サーバーの値を反映済みなら、古いかもしれないキャッシュで上書きしない
+          if (cancelled || serverApplied || !cached) return;
+          const parsed = JSON.parse(cached) as { scheme?: SchemeKey; accent?: AccentKey };
+          if (parsed.scheme) setSchemeState(parsed.scheme);
+          if (parsed.accent) setAccentState(parsed.accent);
+        })
+        .catch(() => undefined);
     }
+
     setLoading(true);
     authenticatedFetch(getApiUrl('/theme-settings'))
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
+        if (cancelled) return;
+        serverApplied = true;
         if (data?.scheme) setSchemeState(data.scheme);
         if (data?.accent) setAccentState(data.accent);
         if (email && data && (data.scheme || data.accent)) {
@@ -218,8 +233,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         }
       })
       .catch(() => undefined)
-      .finally(() => setLoading(false));
-  }, [isAuthenticated, systemScheme, email]);
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, email]);
 
   const persist = useCallback(async (next: { scheme: SchemeKey; accent: AccentKey }) => {
     const res = await authenticatedFetch(getApiUrl('/theme-settings'), {
