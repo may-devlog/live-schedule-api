@@ -32,6 +32,8 @@ export default function RegisterScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [registrationStatus, setRegistrationStatus] = useState<RegistrationStatus>('checking');
+  // 登録に成功したら、ログイン画面へ移らずに「確認メールを送信しました」の案内を表示する
+  const [sentEmail, setSentEmail] = useState<string | null>(null);
   const { register } = useAuth();
   const router = useRouter();
   const registrationSuspended = registrationStatus === 'suspended';
@@ -91,7 +93,8 @@ export default function RegisterScreen() {
       setLoading(true);
       setError(null);
       await register(email.trim(), password, shareId.trim());
-      router.replace('/login');
+      setSentEmail(email.trim());
+      setPassword('');
     } catch (submitError: any) {
       setError(submitError?.message || '登録に失敗しました');
     } finally {
@@ -106,6 +109,23 @@ export default function RegisterScreen() {
         <View style={styles.decorLeft} />
         <View style={styles.decorRight} />
         <View style={styles.main}>
+          {sentEmail ? (
+          <View style={styles.form}>
+            <View style={styles.logoWrap}><BrandMark size={58} /></View>
+            <Text style={styles.title}>確認メールを送信しました</Text>
+            <Text style={styles.subtitle}>
+              <Text style={styles.sentEmail}>{sentEmail}</Text>
+              {' 宛てに、メールアドレス確認用のリンクをお送りしました。'}
+            </Text>
+            <View style={styles.sentInfoBox}>
+              <Text style={styles.sentInfoText}>メール内のリンクを開くと登録が完了し、ログインできるようになります。リンクの有効期限は24時間です。</Text>
+              <Text style={[styles.sentInfoText, styles.sentInfoTextSpaced]}>メールが届かない場合は、迷惑メールフォルダもご確認ください。</Text>
+            </View>
+            <TouchableOpacity style={styles.registerButton} onPress={() => router.replace('/login')}>
+              <Text style={styles.registerButtonText}>ログイン画面へ</Text>
+            </TouchableOpacity>
+          </View>
+          ) : (
           <View style={styles.form}>
             <View style={styles.logoWrap}><BrandMark size={58} /></View>
             <Text style={styles.title}>新規登録</Text>
@@ -179,6 +199,7 @@ export default function RegisterScreen() {
               <Text style={styles.loginLinkText}>ログイン画面に戻る</Text>
             </TouchableOpacity>
           </View>
+          )}
           <Text style={styles.tagline}>ライブの予定と費用を、ひとつの場所に。</Text>
         </View>
         <PublicFooter compact />
@@ -200,6 +221,10 @@ const getStyles = (colors: ThemeColors) => StyleSheet.create({
   noticeBox: { backgroundColor: '#FFFBEB', borderRadius: 12, padding: 16, marginBottom: 24, borderLeftWidth: 4, borderLeftColor: '#D97706' },
   noticeTitle: { color: '#92400E', fontSize: 15, fontWeight: '800', marginBottom: 6 },
   noticeBody: { color: '#92400E', fontSize: 13, lineHeight: 20 },
+  sentEmail: { color: colors.ink, fontWeight: '800' },
+  sentInfoBox: { backgroundColor: colors.surfaceAlt, borderRadius: 12, padding: 16, borderWidth: 1, borderColor: colors.border },
+  sentInfoText: { color: colors.muted, fontSize: 13, lineHeight: 20 },
+  sentInfoTextSpaced: { marginTop: 8 },
   label: { color: colors.ink, fontSize: 14, fontWeight: '700', marginBottom: 8 },
   input: { height: 50, borderWidth: 1, borderColor: colors.border, borderRadius: 10, paddingHorizontal: 14, fontSize: 15, color: colors.ink, backgroundColor: colors.surface, marginBottom: 18 },
   passwordContainer: { height: 50, flexDirection: 'row', alignItems: 'stretch', borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface, overflow: 'hidden' },
