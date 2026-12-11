@@ -121,6 +121,9 @@ struct AuthResponse {
     token: Option<String>, // メール未確認の場合はNone
     email: String,
     email_verified: bool,
+    // 新規登録時のみ: 確認メールの送信要求がメール送信サービスに受け付けられたか（受信箱への到達は保証しない）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_email_sent: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -729,7 +732,8 @@ fn get_email_from() -> String {
 }
 
 // メール送信（開発環境ではコンソールに出力、本番環境ではResendを使用）
-async fn send_verification_email(email: &str, token: &str) {
+// 戻り値: 送信要求が受け付けられた（開発環境でコンソールに出力した場合を含む）ときは true、Resend が拒否したときは false
+async fn send_verification_email(email: &str, token: &str) -> bool {
     // 確認ページはフロントエンド側（/verify-email）にあるため、APIのBASE_URLではなくFRONTEND_URLを使う
     let frontend_url = get_frontend_url();
     let verification_url = format!("{}/verify-email?token={}", frontend_url.trim_end_matches('/'), urlencoding::encode(token));
@@ -753,17 +757,12 @@ async fn send_verification_email(email: &str, token: &str) {
         match resend.emails.send(email_options).await {
             Ok(result) => {
                 println!("[EMAIL] Verification email sent successfully to {}: {:?}", email, result);
+                true
             }
             Err(e) => {
+                // 確認URLはログに出さない（ログを見られる人がそのリンクで確認を完了できてしまうため）
                 eprintln!("[EMAIL] Failed to send verification email to {}: {:?}", email, e);
-                // フォールバック: コンソールに出力
-                println!("=== メール送信（フォールバック） ===");
-                println!("宛先: {}", email);
-                println!("件名: メールアドレスの確認");
-                println!("本文:");
-                println!("以下のURLをクリックしてメールアドレスを確認してください:");
-                println!("{}", verification_url);
-                println!("===========================");
+                false
             }
         }
     } else {
@@ -776,6 +775,7 @@ async fn send_verification_email(email: &str, token: &str) {
         println!("以下のURLをクリックしてメールアドレスを確認してください:");
         println!("{}", verification_url);
         println!("===========================");
+        true
     }
 }
 
@@ -2528,11 +2528,13 @@ async fn register(
     // ユーザーを作成（メール未確認状態）
     println!("[REGISTER] Inserting user into database...");
     let _result = sqlx::query(
-        "INSERT INTO users (email, password_hash, email_verified, verification_token, share_id, sharing_enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?, 0, ?, ?)",
+        "INSERT INTO users (email, password_hash, email_verified, verification_token, verification_expires, verification_sent_at, share_id, sharing_enabled, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, 0, ?, ?)",
     )
     .bind(&email_to_store)
     .bind(&password_hash)
     .bind(&verification_token)
+    .bind(verification_expires_from_now())
+    .bind(&now)
     .bind(&share_id)
     .bind(&now)
     .bind(&now)
@@ -2562,13 +2564,18 @@ async fn register(
 
     // メール送信
     println!("[REGISTER] Sending verification email...");
-    send_verification_email(&email_to_store, &verification_token).await;
-    println!("[REGISTER] Verification email sent");
+    let verification_email_sent = send_verification_email(&email_to_store, &verification_token).await;
+    println!("[REGISTER] Verification email sent: {}", verification_email_sent);
+    if !verification_email_sent {
+        // 送れなかった場合は、すぐに再送できるよう送信時刻の記録を消す（リンクの期限は残す）
+        clear_verification_send_record(&pool, &verification_token).await;
+    }
 
     let response = AuthResponse {
         token: None, // メール未確認のためトークンは発行しない
         email: email_to_store.clone(),
         email_verified: false,
+        verification_email_sent: Some(verification_email_sent),
     };
     println!("[REGISTER] Returning success response");
     Ok(Json(response))
@@ -2647,6 +2654,7 @@ async fn login(
             token: None,
             email: user.email,
             email_verified: false,
+            verification_email_sent: None,
         }));
     }
 
@@ -2656,7 +2664,170 @@ async fn login(
         token: Some(token),
         email: user.email,
         email_verified: true,
+        verification_email_sent: None,
     }))
+}
+
+const VERIFICATION_TOKEN_TTL_HOURS: i64 = 24;
+// 同じアカウントへの確認メールの再送は、前回の送信からこの秒数が経つまで行わない（大量送信の防止）
+const VERIFICATION_RESEND_COOLDOWN_SECS: i64 = 60;
+
+fn verification_expires_from_now() -> String {
+    (Utc::now() + chrono::Duration::hours(VERIFICATION_TOKEN_TTL_HOURS)).to_rfc3339()
+}
+
+fn verification_token_expired(expires: Option<&str>, now: DateTime<Utc>) -> bool {
+    match expires.and_then(|e| DateTime::parse_from_rfc3339(e).ok()) {
+        Some(expires_at) => now >= expires_at.with_timezone(&Utc),
+        None => false,
+    }
+}
+
+// 最後に送った時刻から待ち時間が経っていれば再送できる。記録がない（古いトークン・送信失敗後）場合は待たずに再送できる
+fn verification_resend_allowed(sent_at: Option<&str>, now: DateTime<Utc>) -> bool {
+    match sent_at.and_then(|e| DateTime::parse_from_rfc3339(e).ok()) {
+        Some(sent_at) => now - sent_at.with_timezone(&Utc) >= chrono::Duration::seconds(VERIFICATION_RESEND_COOLDOWN_SECS),
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod verification_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn expiry_is_enforced_only_when_set() {
+        let now = Utc::now();
+        let past = (now - chrono::Duration::minutes(1)).to_rfc3339();
+        let future = (now + chrono::Duration::hours(1)).to_rfc3339();
+        assert!(verification_token_expired(Some(&past), now));
+        assert!(!verification_token_expired(Some(&future), now));
+        assert!(!verification_token_expired(None, now));
+    }
+
+    #[test]
+    fn resend_waits_for_cooldown_after_last_send() {
+        let now = Utc::now();
+        let just_sent = now.to_rfc3339();
+        let sent_two_minutes_ago = (now - chrono::Duration::minutes(2)).to_rfc3339();
+        assert!(!verification_resend_allowed(Some(&just_sent), now));
+        assert!(verification_resend_allowed(Some(&sent_two_minutes_ago), now));
+        assert!(verification_resend_allowed(None, now));
+    }
+}
+
+// 確認メールを送れなかったときに、再送の待ち時間の基準になる送信時刻を消す。
+// 失敗した送信のトークンがまだ現行の場合だけ消し、その間に別の再送で発行されたトークンの記録には触れない
+async fn clear_verification_send_record(pool: &Pool<Sqlite>, failed_token: &str) {
+    if let Err(e) = sqlx::query("UPDATE users SET verification_sent_at = NULL WHERE verification_token = ? AND email_verified = 0")
+        .bind(failed_token)
+        .execute(pool)
+        .await
+    {
+        eprintln!("[EMAIL] Failed to clear verification send record: {:?}", e);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ResendVerificationRequest {
+    email: String,
+}
+
+// POST /auth/resend-verification - 確認メールの再送
+// 登録の有無や確認済みかどうかが第三者に分からないよう、送らない場合も同じ成功応答を返す。
+// メールの送信は応答と切り離して裏で行い、送信の成否や所要時間が応答に表れないようにする（失敗はログに残す）。
+async fn resend_verification_email(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Extension(pool): Extension<Pool<Sqlite>>,
+    Json(payload): Json<ResendVerificationRequest>,
+) -> Result<Json<VerifyEmailResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let client_ip = client_ip_from_headers(&addr, &headers);
+    if !check_auth_rate_limit("resend_verification", &client_ip) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorResponse { error: "試行回数が多すぎます。しばらく時間をおいて再度お試しください".to_string() }),
+        ));
+    }
+
+    let generic_ok = || {
+        Json(VerifyEmailResponse {
+            success: true,
+            message: "未確認のアカウントがある場合は、確認メールを再送しました。届かない場合は、しばらくしてからもう一度お試しください".to_string(),
+        })
+    };
+
+    let email = payload.email.trim();
+    if email.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse { error: "メールアドレスを入力してください".to_string() }),
+        ));
+    }
+
+    let row: Option<(i64, String, i32, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, email, email_verified, verification_sent_at, verification_token, verification_expires FROM users WHERE email = ?",
+    )
+    .bind(email)
+    .fetch_optional(&pool)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: "Database error".to_string() }),
+        )
+    })?;
+
+    let Some((user_id, stored_email, email_verified, sent_at, previous_token, previous_expires)) = row else {
+        return Ok(generic_ok());
+    };
+    if email_verified != 0 || !verification_resend_allowed(sent_at.as_deref(), Utc::now()) {
+        return Ok(generic_ok());
+    }
+
+    // 新しいトークンを発行し、以前のリンクは無効にする。
+    // 読み取った送信時刻が変わっていない場合だけ更新し、同時に来た再送のうち1件だけが送信へ進むようにする
+    let token = generate_token();
+    let now = Utc::now().to_rfc3339();
+    let updated = sqlx::query("UPDATE users SET verification_token = ?, verification_expires = ?, verification_sent_at = ?, updated_at = ? WHERE id = ? AND email_verified = 0 AND verification_sent_at IS ?")
+        .bind(&token)
+        .bind(verification_expires_from_now())
+        .bind(&now)
+        .bind(&now)
+        .bind(user_id)
+        .bind(&sent_at)
+        .execute(&pool)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error: "Database error".to_string() }),
+            )
+        })?;
+    if updated.rows_affected() == 0 {
+        // 別の再送が先に送信した（または確認が完了した）ので、ここでは送らない
+        return Ok(generic_ok());
+    }
+
+    tokio::spawn(async move {
+        if !send_verification_email(&stored_email, &token).await {
+            // 届かなかった新しいリンクの代わりに、前のリンクと期限に戻す。送信時刻は消して、待たずに再試行できるようにする。
+            // この送信のトークンがまだ現行の場合だけ戻し、その間に発行された別のリンクには触れない
+            match sqlx::query("UPDATE users SET verification_token = ?, verification_expires = ?, verification_sent_at = NULL WHERE id = ? AND email_verified = 0 AND verification_token = ?")
+                .bind(&previous_token)
+                .bind(&previous_expires)
+                .bind(user_id)
+                .bind(&token)
+                .execute(&pool)
+                .await
+            {
+                Ok(_) => eprintln!("[EMAIL] Resend failed for user {}; restored the previous verification link", user_id),
+                Err(e) => eprintln!("[EMAIL] Resend failed for user {} and the previous link could not be restored: {:?}", user_id, e),
+            }
+        }
+    });
+
+    Ok(generic_ok())
 }
 
 // POST /auth/verify-email - メールアドレス確認
@@ -2695,13 +2866,44 @@ async fn verify_email(
         }));
     }
 
+    // 有効期限（発行から24時間）を過ぎたリンクは拒否する。期限の列がない古いトークンは従来どおり受け付ける。
+    // 期限はこのトークンと同じ行・同じ世代のものを読む（途中で再送されていたら見つからない）
+    let verification_expires: Option<Option<String>> = sqlx::query_scalar("SELECT verification_expires FROM users WHERE id = ? AND verification_token = ?")
+        .bind(user.id)
+        .bind(&payload.token)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error: "Database error".to_string() }),
+            )
+        })?;
+    let Some(verification_expires) = verification_expires else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse { error: "無効な確認トークンです".to_string() }),
+        ));
+    };
+    if verification_token_expired(verification_expires.as_deref(), Utc::now()) {
+        return Err((
+            StatusCode::GONE,
+            Json(ErrorResponse {
+                error: "確認リンクの有効期限が切れています。ログイン画面から確認メールを再送してください".to_string(),
+            }),
+        ));
+    }
+
     // メール確認を完了
     let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "UPDATE users SET email_verified = 1, verification_token = NULL, updated_at = ? WHERE id = ?",
+    // 照合したトークンと期限がまだ現行の場合だけ確認を完了する。途中で再送されていたら、古いリンクでは確認しない
+    let verified = sqlx::query(
+        "UPDATE users SET email_verified = 1, verification_token = NULL, verification_expires = NULL, verification_sent_at = NULL, updated_at = ? WHERE id = ? AND email_verified = 0 AND verification_token = ? AND verification_expires IS ?",
     )
     .bind(&now)
     .bind(user.id)
+    .bind(&payload.token)
+    .bind(&verification_expires)
     .execute(&pool)
     .await
     .map_err(|_| {
@@ -2712,6 +2914,12 @@ async fn verify_email(
             }),
         )
     })?;
+    if verified.rows_affected() == 0 {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorResponse { error: "無効な確認トークンです".to_string() }),
+        ));
+    }
 
     Ok(Json(VerifyEmailResponse {
         success: true,
@@ -8992,6 +9200,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/auth/login", post(login))
         .route("/auth/verify-email", post(verify_email))
         .route("/auth/request-password-reset", post(request_password_reset))
+        .route("/auth/resend-verification", post(resend_verification_email))
         .route("/auth/reset-password", post(reset_password))
         .route("/auth/change-email", post(change_email_request))
         .route("/auth/verify-email-change", post(verify_email_change))
@@ -9474,6 +9683,19 @@ async fn init_db(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
         .execute(pool)
         .await;
     
+    // 確認メールのリンクの有効期限（発行から24時間）。再送時に更新する
+    let _ = sqlx::query("ALTER TABLE users ADD COLUMN verification_expires TEXT")
+        .execute(pool)
+        .await;
+    // 確認メールを最後に送った時刻。同じアカウントへの再送の間隔を判定する（送信に失敗したときは消す）
+    let _ = sqlx::query("ALTER TABLE users ADD COLUMN verification_sent_at TEXT")
+        .execute(pool)
+        .await;
+    // 上の追加は「既に列がある」以外の失敗も無視するので、メール確認に使う列が揃っていることをここで確かめ、なければ起動を止める
+    sqlx::query("SELECT verification_expires, verification_sent_at FROM users LIMIT 0")
+        .execute(pool)
+        .await?;
+
     // 既存のusersテーブルにshare_idとsharing_enabledカラムを追加（マイグレーション）
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN share_id TEXT UNIQUE")
         .execute(pool)
