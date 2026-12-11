@@ -1,0 +1,15 @@
+# Cloudflare Pages のレスポンスヘッダー設定。
+#
+# ユーザーごとの共有ページ（/share/...）と、ユーザーが公開にした予定のページ
+# （/public/...）は、検索エンジンの結果に出さない。
+#
+# robots.txt の Disallow は使わないこと。クロール自体を止めると Google が
+# このヘッダーを読めなくなり、URL だけが検索結果に残ることがあるため。
+/share/*
+  X-Robots-Tag: noindex, nofollow
+
+/public
+  X-Robots-Tag: noindex, nofollow
+
+/public/*
+  X-Robots-Tag: noindex, nofollow
