@@ -86,6 +86,16 @@ export function NotionMultiSelect({
   // 通信の結果を待つ間は、同じ一覧を書き換える操作を受け付けない
   const busy = isRenaming || isSaving || checkingLabel !== null;
 
+  // 削除を含む一覧を保存できたとき、削除した名前を選択から外す
+  // 「キャンセル」で戻す選択と、保存中に「キャンセル」を押して戻った選択の両方が対象
+  const dropSavedDeletions = (updated: SelectOption[]) => {
+    const isDeleted = (label: string) =>
+      options.some((opt) => opt.label === label) && !updated.some((opt) => opt.label === label);
+    valueAtOpen.current = joinValues(splitValues(valueAtOpen.current).filter((v) => !isDeleted(v)));
+    const current = splitValues(latest.current.value);
+    if (current.some(isDeleted)) onValueChange(joinValues(current.filter((v) => !isDeleted(v))));
+  };
+
   // 選択されたオプションを取得（選択順を保持）
   const selectedOptions = selectedValues
     .map((label) => tempOptions.find((opt) => opt.label === label))
@@ -220,8 +230,10 @@ export function NotionMultiSelect({
         joinValues([...new Set(splitValues(current).map((v) => (v === oldLabel ? newLabel : v)))]);
       valueAtOpen.current = renameIn(valueAtOpen.current);
       if (splitValues(latest.current.value).includes(oldLabel)) {
-        onValueChange(renameIn(latest.current.value));
+        latest.current.value = renameIn(latest.current.value);
+        onValueChange(latest.current.value);
       }
+      dropSavedDeletions(updatedOptions); // 保存前の削除も一緒に保存されている
     }
 
     setEditingLabel(null);
@@ -295,6 +307,7 @@ export function NotionMultiSelect({
       setIsSaving(true);
       try {
         if (!(await onOptionsChange(tempOptions))) return;
+        dropSavedDeletions(tempOptions);
       } finally {
         setIsSaving(false);
       }
@@ -352,6 +365,7 @@ export function NotionMultiSelect({
       Alert.alert("保存完了", "並び順を保存しました");
       setTempOptions(updatedOptions);
       await onOptionsChange(updatedOptions, true); // 保存済みの内容を親の一覧にも反映する
+      dropSavedDeletions(updatedOptions);
     } catch (error) {
       console.error("Failed to save order:", error);
       notifySaveError(error, "並び順の保存に失敗しました");
