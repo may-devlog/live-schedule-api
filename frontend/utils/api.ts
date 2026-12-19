@@ -38,7 +38,8 @@ export async function authenticatedFetch(
     headers,
   });
 
-  if (response.status === 401 && token) {
+  // 呼び出し側が中止した通信の応答は、今のログインの状態とは関係がないため無視する
+  if (response.status === 401 && token && !options.signal?.aborted) {
     unauthorizedHandler?.();
   }
 

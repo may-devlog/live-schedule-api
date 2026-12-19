@@ -24,7 +24,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use sqlx::sqlite::SqlitePoolOptions;
-use sqlx::{Connection, Pool, Sqlite};
+use sqlx::{Connection, Pool, Sqlite, SqliteConnection};
 use std::net::SocketAddr;
 use tower_http::cors::{Any, AllowOrigin, CorsLayer};
 use resend_rs::types::CreateEmailBaseOptions;
@@ -1243,6 +1243,104 @@ async fn ensure_session_active(pool: &Pool<Sqlite>, claims: &Claims) -> Result<(
             Err(StatusCode::UNAUTHORIZED)
         }
         Some(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod schedule_link_tests {
+    use super::*;
+
+    const ID: AuthenticatedUser = AuthenticatedUser { user_id: 1 };
+
+    // 接続を1本にして、トランザクションの外でDBを使う処理が混ざれば止まるようにする
+    async fn pool() -> Pool<Sqlite> {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(2))
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        init_db(&pool).await.unwrap();
+        sqlx::query("INSERT INTO users (id, email, password_hash) VALUES (1, 'a@example.com', 'unused')")
+            .execute(&pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO select_options (user_id, option_type, options_json) VALUES (1, 'statuses', '[{"label":"中止","group":"canceled"}]')"#)
+            .execute(&pool).await.unwrap();
+        pool
+    }
+
+    fn body(title: &str, related: &[i32]) -> Json<NewSchedule> {
+        Json(serde_json::from_value(serde_json::json!({
+            "title": title, "date": "2026-01-01", "area": "東京", "venue": "会場",
+            "status": "中止", "related_schedule_ids": related,
+        })).unwrap())
+    }
+
+    async fn create(pool: &Pool<Sqlite>, title: &str, related: &[i32]) -> Result<Schedule, StatusCode> {
+        create_schedule(ID, Extension(pool.clone()), body(title, related))
+            .await.map(|(_, Json(s))| s).map_err(|(status, _)| status)
+    }
+
+    async fn update(pool: &Pool<Sqlite>, seq: i32, title: &str, related: &[i32]) -> Result<Schedule, StatusCode> {
+        update_schedule(Path(seq), ID, Extension(pool.clone()), body(title, related))
+            .await.map(|Json(s)| s).map_err(|(status, _)| status)
+    }
+
+    async fn links(pool: &Pool<Sqlite>) -> Vec<(String, Option<String>)> {
+        sqlx::query_as("SELECT title, related_schedule_ids FROM schedules ORDER BY id").fetch_all(pool).await.unwrap()
+    }
+
+    fn row(title: &str, ids: Option<&str>) -> (String, Option<String>) {
+        (title.to_string(), ids.map(str::to_string))
+    }
+
+    #[tokio::test]
+    async fn keeps_links_on_both_sides_through_create_update_and_delete() {
+        let pool = pool().await;
+        create(&pool, "A", &[]).await.unwrap();
+        let b = create(&pool, "B", &[1]).await.unwrap();
+        assert!(b.is_canceled);
+        assert_eq!(links(&pool).await, [row("A", Some("[2]")), row("B", Some("[1]"))]);
+
+        update(&pool, 2, "B", &[]).await.unwrap();
+        assert_eq!(links(&pool).await, [row("A", None), row("B", None)]);
+        update(&pool, 2, "B", &[1]).await.unwrap();
+
+        delete_schedule(Path(1), ID, Extension(pool.clone())).await.map_err(|(s, _)| s).unwrap();
+        assert_eq!(links(&pool).await, [row("B", None)]);
+        let missing = delete_schedule(Path(1), ID, Extension(pool.clone())).await.map_err(|(s, _)| s);
+        assert_eq!(missing.unwrap_err(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn saves_nothing_when_a_later_step_fails() {
+        let pool = pool().await;
+        create(&pool, "A", &[]).await.unwrap();
+        create(&pool, "B", &[]).await.unwrap();
+        let before = links(&pool).await;
+
+        // 関連ライブの更新の失敗
+        sqlx::query("CREATE TRIGGER fail BEFORE UPDATE OF related_schedule_ids ON schedules WHEN NEW.id = 1 BEGIN SELECT RAISE(ABORT, 'fail'); END")
+            .execute(&pool).await.unwrap();
+        assert!(create(&pool, "C", &[1]).await.is_err());
+        assert!(update(&pool, 2, "B2", &[1]).await.is_err());
+        assert_eq!(links(&pool).await, before);
+
+        // 保存後の再取得の失敗
+        sqlx::query("DROP TRIGGER fail").execute(&pool).await.unwrap();
+        sqlx::query("ALTER TABLE select_options RENAME TO unavailable").execute(&pool).await.unwrap();
+        assert!(create(&pool, "C", &[]).await.is_err());
+        assert_eq!(links(&pool).await, before);
+    }
+
+    #[tokio::test]
+    async fn public_detail_returns_only_public_schedules() {
+        let pool = pool().await;
+        create(&pool, "A", &[]).await.unwrap();
+        let (id,): (String,) = sqlx::query_as("SELECT public_id FROM schedules").fetch_one(&pool).await.unwrap();
+        let Json(shown) = get_public_schedule(Path(id.clone()), Extension(pool.clone())).await.unwrap();
+        assert!(shown.is_canceled);
+        sqlx::query("UPDATE schedules SET is_public = 0").execute(&pool).await.unwrap();
+        assert!(get_public_schedule(Path(id), Extension(pool)).await.is_err());
     }
 }
 
@@ -5294,16 +5392,18 @@ async fn list_upcoming(
 }
 
 // ロールアップ計算関数
-async fn calculate_rollup(
-    pool: &Pool<Sqlite>,
-    schedule_id: i64,
-) -> Result<(), sqlx::Error> {
+async fn calculate_rollup(pool: &Pool<Sqlite>, schedule_id: i64) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    calculate_rollup_on(&mut conn, schedule_id).await
+}
+
+async fn calculate_rollup_on(conn: &mut SqliteConnection, schedule_id: i64) -> Result<(), sqlx::Error> {
     // total_fare: 関連するtrafficsのfareの合計
     let total_fare: Option<i32> = sqlx::query_scalar(
         "SELECT COALESCE(SUM(fare), 0) FROM traffics WHERE schedule_id = ?"
     )
     .bind(schedule_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?
     .map(|sum: i64| sum as i32);
     
@@ -5312,7 +5412,7 @@ async fn calculate_rollup(
         "SELECT COALESCE(SUM(fee), 0) FROM stays WHERE schedule_id = ?"
     )
     .bind(schedule_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?
     .map(|sum: i64| sum as i32);
     
@@ -5321,7 +5421,7 @@ async fn calculate_rollup(
         "SELECT ticket_fee, drink_fee, other FROM schedules WHERE id = ?"
     )
     .bind(schedule_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     
     let (ticket_fee, drink_fee, other) = schedule_row.unwrap_or((None, None, None));
@@ -5356,10 +5456,57 @@ async fn calculate_rollup(
     .bind(Some(total_cost))
     .bind(&now)
     .bind(schedule_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     
     Ok(())
+}
+
+// 関連ライブの側の関連先に、own_idを追加（linked=true）または削除する。相手が無ければ何もしない
+async fn set_related_link(
+    conn: &mut SqliteConnection,
+    related_id: i32,
+    own_id: i32,
+    linked: bool,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    let Some((saved,)) =
+        sqlx::query_as::<_, (Option<String>,)>("SELECT related_schedule_ids FROM schedules WHERE id = ?")
+            .bind(related_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    else {
+        return Ok(());
+    };
+    let mut ids: Vec<i32> = saved
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    if ids.contains(&own_id) == linked {
+        return Ok(());
+    }
+    if linked {
+        ids.push(own_id);
+    } else {
+        ids.retain(|id| *id != own_id);
+    }
+    let json = if ids.is_empty() { None } else { serde_json::to_string(&ids).ok() };
+    sqlx::query("UPDATE schedules SET related_schedule_ids = ?, updated_at = ? WHERE id = ?")
+        .bind(json)
+        .bind(now)
+        .bind(related_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+fn schedule_db_error(e: sqlx::Error) -> (StatusCode, Json<ErrorResponse>) {
+    eprintln!("[Schedule] Database error: {}", e);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorResponse {
+            error: "データベースエラーが発生しました".to_string(),
+        }),
+    )
 }
 
 // POST /schedules
@@ -5373,6 +5520,8 @@ async fn create_schedule(
     let is_public = payload.is_public.unwrap_or(true) as i32;
     eprintln!("[CreateSchedule] is_public value: {} (from payload: {:?})", is_public, payload.is_public);
 
+    // 途中で失敗したときに保存だけが残らないよう、関連ライブの更新までを1つのトランザクションで行う
+    let mut tx = pool.begin().await.map_err(schedule_db_error)?;
     let result = sqlx::query(
         r#"
         INSERT INTO schedules (
@@ -5446,7 +5595,7 @@ async fn create_schedule(
     .bind(user.user_id)
     .bind(&now)
     .bind(&now)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .map_err(|_| {
         (
@@ -5460,7 +5609,7 @@ async fn create_schedule(
     let last_id = result.last_insert_rowid();
 
     // ロールアップ計算を実行
-    calculate_rollup(&pool, last_id).await.ok();
+    calculate_rollup_on(&mut tx, last_id).await.ok();
     
     // 計算後のスケジュールを再取得
     let row: ScheduleRow = sqlx::query_as::<_, ScheduleRow>(
@@ -5500,7 +5649,7 @@ async fn create_schedule(
         "#,
     )
     .bind(last_id)
-    .fetch_one(&pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|_| {
         (
@@ -5513,84 +5662,14 @@ async fn create_schedule(
 
     let schedule = row_to_schedule(row);
     
-    // 双方向リレーションを更新
-    // 新規作成時は、related_schedule_idsに含まれるスケジュールに対して、このスケジュールを追加
-    if let Some(related_ids) = &payload.related_schedule_ids {
-        for related_id in related_ids {
-            // 関連スケジュールを取得
-            let related_row: Option<ScheduleRow> = sqlx::query_as::<_, ScheduleRow>(
-                r#"
-                SELECT
-                  id,
-                  title,
-                  "group",
-                  date,
-                  open,
-                  start,
-                  "end",
-                  notes,
-                  category,
-                  area,
-                  venue,
-                  target,
-                  lineup,
-                  seller,
-                  ticket_fee,
-                  drink_fee,
-                  other,
-                  total_fare,
-                  stay_fee,
-                  travel_cost,
-                  total_cost,
-                  status,
-                  related_schedule_ids,
-                  user_id,
-                  user_seq,
-                  CAST(is_public AS INTEGER) as is_public,
-                  (SELECT options_json FROM select_options o WHERE o.user_id = schedules.user_id AND o.option_type = 'statuses') as status_options,
-                  created_at,
-                  updated_at
-                FROM schedules
-                WHERE id = ?
-                "#,
-            )
-            .bind(related_id)
-            .fetch_optional(&pool)
+    // 関連ライブの側にも、このライブを追加する
+    for related_id in payload.related_schedule_ids.iter().flatten() {
+        set_related_link(&mut tx, *related_id, last_id as i32, true, &now)
             .await
-            .ok()
-            .flatten();
-            
-            if let Some(related) = related_row {
-                // 既存のrelated_schedule_idsを取得
-                let mut related_ids_vec: Vec<i32> = related.related_schedule_ids
-                    .as_ref()
-                    .and_then(|json| serde_json::from_str::<Vec<i32>>(json).ok())
-                    .unwrap_or_default();
-                
-                // このスケジュールIDが含まれていない場合のみ追加
-                if !related_ids_vec.contains(&(last_id as i32)) {
-                    related_ids_vec.push(last_id as i32);
-                    let updated_json = serde_json::to_string(&related_ids_vec).ok();
-                    
-                    // 関連スケジュールを更新
-                    let _ = sqlx::query(
-                        r#"
-                        UPDATE schedules SET
-                          related_schedule_ids = ?,
-                          updated_at = ?
-                        WHERE id = ?
-                        "#,
-                    )
-                    .bind(&updated_json)
-                    .bind(&now)
-                    .bind(related_id)
-                    .execute(&pool)
-                    .await;
-                }
-            }
-        }
+            .map_err(schedule_db_error)?;
     }
-    
+    tx.commit().await.map_err(schedule_db_error)?;
+
     Ok((StatusCode::CREATED, Json(schedule)))
 }
 
@@ -5689,6 +5768,8 @@ async fn update_schedule(
         .cloned()
         .collect();
     
+    // 途中で失敗したときに保存だけが残らないよう、関連ライブの更新までを1つのトランザクションで行う
+    let mut tx = pool.begin().await.map_err(schedule_db_error)?;
     let result = sqlx::query(
         r#"
         UPDATE schedules SET
@@ -5747,7 +5828,7 @@ async fn update_schedule(
     .bind(&now)
     .bind(real_id)
     .bind(user.user_id)
-    .execute(&pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         eprintln!("[UpdateSchedule] Database error when updating schedule: {}", e);
@@ -5769,7 +5850,7 @@ async fn update_schedule(
     }
 
     // ロールアップ計算を実行
-    calculate_rollup(&pool, real_id as i64).await.ok();
+    calculate_rollup_on(&mut tx, real_id as i64).await.ok();
 
     // 計算後のスケジュールを再取得
     let row: ScheduleRow = sqlx::query_as::<_, ScheduleRow>(
@@ -5809,7 +5890,7 @@ async fn update_schedule(
         "#,
     )
     .bind(real_id)
-    .fetch_one(&pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|_| {
         (
@@ -5822,149 +5903,15 @@ async fn update_schedule(
 
     let schedule = row_to_schedule(row);
     
-    // 双方向リレーションを更新
-    // 追加されたIDに対して、このスケジュールを追加
-    for related_id in &added_ids {
-        let related_row: Option<ScheduleRow> = sqlx::query_as::<_, ScheduleRow>(
-            r#"
-            SELECT
-              id,
-              title,
-              "group",
-              date,
-              open,
-              start,
-              "end",
-              notes,
-              category,
-              area,
-              venue,
-              target,
-              lineup,
-              seller,
-              ticket_fee,
-              drink_fee,
-              other,
-              total_fare,
-              stay_fee,
-              travel_cost,
-              total_cost,
-              status,
-              related_schedule_ids,
-              user_id,
-              user_seq,
-              CAST(is_public AS INTEGER) as is_public,
-              (SELECT options_json FROM select_options o WHERE o.user_id = schedules.user_id AND o.option_type = 'statuses') as status_options,
-              created_at,
-              updated_at
-            FROM schedules
-            WHERE id = ?
-            "#,
-        )
-        .bind(related_id)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten();
-        
-        if let Some(related) = related_row {
-            let mut related_ids_vec: Vec<i32> = related.related_schedule_ids
-                .as_ref()
-                .and_then(|json| serde_json::from_str::<Vec<i32>>(json).ok())
-                .unwrap_or_default();
-            
-            if !related_ids_vec.contains(&real_id) {
-                related_ids_vec.push(real_id);
-                let updated_json = serde_json::to_string(&related_ids_vec).ok();
-                
-                let _ = sqlx::query(
-                    r#"
-                    UPDATE schedules SET
-                      related_schedule_ids = ?,
-                      updated_at = ?
-                    WHERE id = ?
-                    "#,
-                )
-                .bind(&updated_json)
-                .bind(&now)
-                .bind(related_id)
-                .execute(&pool)
-                .await;
-            }
+    // 関連ライブの側にも、このライブの追加・削除を反映する
+    for (ids, linked) in [(&added_ids, true), (&removed_ids, false)] {
+        for related_id in ids {
+            set_related_link(&mut tx, *related_id, real_id, linked, &now)
+                .await
+                .map_err(schedule_db_error)?;
         }
     }
-    
-    // 削除されたIDに対して、このスケジュールを削除
-    for related_id in &removed_ids {
-        let related_row: Option<ScheduleRow> = sqlx::query_as::<_, ScheduleRow>(
-            r#"
-            SELECT
-              id,
-              title,
-              "group",
-              date,
-              open,
-              start,
-              "end",
-              notes,
-              category,
-              area,
-              venue,
-              target,
-              lineup,
-              seller,
-              ticket_fee,
-              drink_fee,
-              other,
-              total_fare,
-              stay_fee,
-              travel_cost,
-              total_cost,
-              status,
-              related_schedule_ids,
-              user_id,
-              user_seq,
-              is_public,
-              created_at,
-              updated_at
-            FROM schedules
-            WHERE id = ?
-            "#,
-        )
-        .bind(related_id)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten();
-        
-        if let Some(related) = related_row {
-            let mut related_ids_vec: Vec<i32> = related.related_schedule_ids
-                .as_ref()
-                .and_then(|json| serde_json::from_str::<Vec<i32>>(json).ok())
-                .unwrap_or_default();
-            
-            related_ids_vec.retain(|&x| x != real_id);
-            let updated_json = if related_ids_vec.is_empty() {
-                None
-            } else {
-                serde_json::to_string(&related_ids_vec).ok()
-            };
-
-            let _ = sqlx::query(
-                r#"
-                UPDATE schedules SET
-                  related_schedule_ids = ?,
-                  updated_at = ?
-                WHERE id = ?
-                "#,
-            )
-            .bind(&updated_json)
-            .bind(&now)
-            .bind(related_id)
-            .execute(&pool)
-            .await;
-        }
-    }
+    tx.commit().await.map_err(schedule_db_error)?;
 
     Ok(Json(schedule))
 }
@@ -5977,152 +5924,33 @@ async fn delete_schedule(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     // スケジュールが存在し、ユーザーが所有しているかチェック
     // Path(id)はユーザーごとの連番(user_seq)として解釈する（内部idではない）
-    let existing: Option<ScheduleRow> = sqlx::query_as::<_, ScheduleRow>(
-        r#"
-        SELECT
-          id,
-          title,
-          "group",
-          date,
-          open,
-          start,
-          "end",
-          notes,
-          category,
-          area,
-          venue,
-          target,
-          lineup,
-          seller,
-          ticket_fee,
-          drink_fee,
-          other,
-          total_fare,
-          stay_fee,
-          travel_cost,
-          total_cost,
-          status,
-          related_schedule_ids,
-          user_id,
-          user_seq,
-          is_public,
-          created_at,
-          updated_at
-        FROM schedules
-        WHERE user_id = ? AND user_seq = ?
-        "#,
+    let mut transaction = option_store::begin(&pool).await.map_err(schedule_db_error)?;
+    let existing: Option<(i32, Option<String>)> = sqlx::query_as(
+        "SELECT id, related_schedule_ids FROM schedules WHERE user_id = ? AND user_seq = ?",
     )
     .bind(user.user_id)
     .bind(id)
-    .fetch_optional(&pool)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "データベースエラーが発生しました".to_string(),
-            }),
-        )
-    })?;
+    .map_err(schedule_db_error)?;
 
-    let existing = existing.ok_or((
+    // 上のクエリで既にuser_id一致を絞り込み済みのため、以降は常にこのユーザーの所有物
+    let (real_id, related_ids) = existing.ok_or((
         StatusCode::NOT_FOUND,
         Json(ErrorResponse {
             error: "スケジュールが見つかりませんでした".to_string(),
         }),
     ))?;
-    // 上のクエリで既にuser_id一致を絞り込み済みのため、以降は常にこのユーザーの所有物
-    let real_id = existing.id as i32;
-
-    let mut transaction = pool.begin().await.map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: "データベースエラーが発生しました".to_string(),
-            }),
-        )
-    })?;
 
     // 関連スケジュールからこのスケジュールへの参照を削除
-    let related_ids: Vec<i32> = existing.related_schedule_ids
-        .as_ref()
-        .and_then(|json| serde_json::from_str::<Vec<i32>>(json).ok())
+    let related_ids: Vec<i32> = related_ids
+        .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
-    
     let now = Utc::now().to_rfc3339();
     for related_id in related_ids {
-        let related_row: Option<ScheduleRow> = sqlx::query_as::<_, ScheduleRow>(
-            r#"
-            SELECT
-              id,
-              title,
-              "group",
-              date,
-              open,
-              start,
-              "end",
-              notes,
-              category,
-              area,
-              venue,
-              target,
-              lineup,
-              seller,
-              ticket_fee,
-              drink_fee,
-              other,
-              total_fare,
-              stay_fee,
-              travel_cost,
-              total_cost,
-              status,
-              related_schedule_ids,
-              user_id,
-              user_seq,
-              is_public,
-              created_at,
-              updated_at
-            FROM schedules
-            WHERE id = ?
-            "#,
-        )
-        .bind(related_id)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten();
-        
-        if let Some(related) = related_row {
-            let mut related_ids_vec: Vec<i32> = related.related_schedule_ids
-                .as_ref()
-                .and_then(|json| serde_json::from_str::<Vec<i32>>(json).ok())
-                .unwrap_or_default();
-            
-            related_ids_vec.retain(|&x| x != real_id);
-            let updated_json = if related_ids_vec.is_empty() {
-                None
-            } else {
-                serde_json::to_string(&related_ids_vec).ok()
-            };
-
-            let _ = sqlx::query(
-                r#"
-                UPDATE schedules SET
-                  related_schedule_ids = ?,
-                  updated_at = ?
-                WHERE id = ?
-                "#,
-            )
-            .bind(&updated_json)
-            .bind(&now)
-            .bind(related_id)
-            .execute(&mut *transaction)
+        set_related_link(&mut transaction, related_id, real_id, false, &now)
             .await
-            .map_err(|_| (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: "関連スケジュールの更新に失敗しました".to_string() }),
-            ))?;
-        }
+            .map_err(schedule_db_error)?;
     }
 
     // 宿泊情報を参照する通知を先に削除
@@ -6317,82 +6145,45 @@ async fn get_public_schedule(
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<PublicSchedule>, StatusCode> {
     // DISABLE_AUTHが設定されている場合、is_publicの条件を無視
-    let row: PublicScheduleRow = if std::env::var("DISABLE_AUTH").is_ok() {
-        sqlx::query_as::<_, PublicScheduleRow>(
-            r#"
-            SELECT
-              id,
-              public_id,
-              title,
-              "group",
-              date,
-              open,
-              start,
-              "end",
-              notes,
-              category,
-              area,
-              venue,
-              target,
-              lineup,
-              seller,
-              ticket_fee,
-              drink_fee,
-              other,
-              total_fare,
-              stay_fee,
-              travel_cost,
-              total_cost,
-              status,
-              related_schedule_ids,
-              is_public
-            FROM schedules
-            WHERE public_id = ?
-            "#,
-        )
-        .bind(&public_id)
-        .fetch_one(&pool)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?
-    } else {
-        sqlx::query_as::<_, PublicScheduleRow>(
-            r#"
-            SELECT
-              id,
-              public_id,
-              title,
-              "group",
-              date,
-              open,
-              start,
-              "end",
-              notes,
-              category,
-              area,
-              venue,
-              target,
-              lineup,
-              seller,
-              ticket_fee,
-              drink_fee,
-              other,
-              total_fare,
-              stay_fee,
-              travel_cost,
-              total_cost,
-              status,
-              related_schedule_ids,
-              CAST(is_public AS INTEGER) as is_public,
-              (SELECT options_json FROM select_options o WHERE o.user_id = schedules.user_id AND o.option_type = 'statuses') as status_options
-            FROM schedules
-            WHERE public_id = ? AND CAST(is_public AS INTEGER) = 1
-            "#,
-        )
-        .bind(&public_id)
-        .fetch_one(&pool)
-        .await
-        .map_err(|_| StatusCode::NOT_FOUND)?
-    };
+    let show_all = std::env::var("DISABLE_AUTH").is_ok();
+    let row: PublicScheduleRow = sqlx::query_as::<_, PublicScheduleRow>(
+        r#"
+        SELECT
+          id,
+          public_id,
+          title,
+          "group",
+          date,
+          open,
+          start,
+          "end",
+          notes,
+          category,
+          area,
+          venue,
+          target,
+          lineup,
+          seller,
+          ticket_fee,
+          drink_fee,
+          other,
+          total_fare,
+          stay_fee,
+          travel_cost,
+          total_cost,
+          status,
+          related_schedule_ids,
+          CAST(is_public AS INTEGER) as is_public,
+          (SELECT options_json FROM select_options o WHERE o.user_id = schedules.user_id AND o.option_type = 'statuses') as status_options
+        FROM schedules
+        WHERE public_id = ? AND (CAST(is_public AS INTEGER) = 1 OR ?)
+        "#,
+    )
+    .bind(&public_id)
+    .bind(show_all)
+    .fetch_one(&pool)
+    .await
+    .map_err(|_| StatusCode::NOT_FOUND)?;
 
     let travel_sharing_enabled = travel_sharing_enabled_for_schedule(&pool, row.id).await;
     let schedule = row_to_public_schedule(&pool, row).await;
