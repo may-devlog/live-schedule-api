@@ -74,7 +74,7 @@ function getBlockedReason(
 }
 
 // 使用状況を調べ、使われていなければ確認ダイアログを表示する。削除してよければtrueを返す
-// 調べている間に一覧が閉じられた場合（isOpenがfalse）は、何も表示せずfalseを返す
+// 調べている間や確認の表示中に一覧が閉じられた場合（isOpenがfalse）は、削除せずfalseを返す
 export async function confirmDeleteOption(params: {
   column: OptionUsageColumn;
   label: string;
@@ -103,7 +103,7 @@ export async function confirmDeleteOption(params: {
       message,
       [
         { text: "キャンセル", style: "cancel", onPress: () => resolve(false) },
-        { text: "削除", style: "destructive", onPress: () => resolve(true) },
+        { text: "削除", style: "destructive", onPress: () => resolve(isOpen()) },
       ],
       { cancelable: true, onDismiss: () => resolve(false) }
     );

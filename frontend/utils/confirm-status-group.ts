@@ -33,7 +33,7 @@ export async function confirmCanceledChange(params: {
       message,
       [
         { text: "キャンセル", style: "cancel", onPress: () => resolve(false) },
-        { text: "変更", onPress: () => resolve(true) },
+        { text: "変更", onPress: () => resolve(isOpen()) },
       ],
       { cancelable: true, onDismiss: () => resolve(false) }
     );
