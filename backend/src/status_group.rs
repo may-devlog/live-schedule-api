@@ -19,15 +19,19 @@ pub fn is_canceled(status: &str, options_json: Option<&str>) -> bool {
     let options: Vec<Value> = options_json
         .and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or_default();
-    let find = |matches: &dyn Fn(&str) -> bool| {
-        options
-            .iter()
-            .filter(|o| o["label"].as_str().is_some_and(matches))
-            .find_map(saved_canceled)
-    };
-    // 空白だけが違う選択肢があり得るため、完全に一致するものを優先する
-    find(&|label| label == status)
-        .or_else(|| find(&|label| label.trim() == status.trim()))
+    // 空白だけが違う選択肢があり得るため、完全に一致するものがあれば（枠が無くても）それだけを見る
+    let is_exact = |o: &&Value| o["label"].as_str() == Some(status);
+    let has_exact = options.iter().any(|o| is_exact(&o));
+    options
+        .iter()
+        .filter(|o| {
+            if has_exact {
+                is_exact(o)
+            } else {
+                o["label"].as_str().is_some_and(|l| l.trim() == status.trim())
+            }
+        })
+        .find_map(saved_canceled)
         .unwrap_or(status.trim() == CANCELED_LABEL)
 }
 
@@ -71,6 +75,9 @@ mod tests {
         assert!(!is_canceled(" 中止 ", saved));
         assert!(is_canceled("中止", saved));
         assert!(is_canceled("中止　", saved));
+        // 完全に一致する選択肢に枠が無ければ、別の選択肢の枠ではなく名前で判断する
+        let saved = Some(r#"[{"label":" 中止 ","group":"canceled"},{"label":"中止"}]"#);
+        assert!(!is_canceled("中止", saved));
     }
 
     #[test]

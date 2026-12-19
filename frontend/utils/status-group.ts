@@ -33,7 +33,7 @@ export function getStatusGroups(kind: StatusKind): StatusGroup[] {
 export function getStatusGroup(option: SelectOption, kind: StatusKind): StatusGroup {
   const groups = STATUS_GROUPS[kind];
   // 空文字など無効な枠は、サーバーと同じく名前から判断する
-  const isValid = option.group !== undefined && option.group in STATUS_GROUP_LABELS;
+  const isValid = option.group !== undefined && STATUS_GROUPS.live.includes(option.group);
   const group = isValid ? option.group : GROUP_BY_LABEL[option.label.trim()];
   return group && groups.includes(group) ? group : groups[0];
 }

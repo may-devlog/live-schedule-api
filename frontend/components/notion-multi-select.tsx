@@ -35,6 +35,14 @@ type NotionMultiSelectProps = {
   onOptionRenamed?: (from: string, to: string) => void; // 同じ選択肢を使う他の項目の値を合わせるため
 };
 
+function splitValues(value: string | null): string[] {
+  return (value ?? "").split(",").map((v) => v.trim()).filter((v) => v);
+}
+
+function joinValues(values: string[]): string | null {
+  return values.join(", ") || null;
+}
+
 export function NotionMultiSelect({
   label,
   value,
@@ -60,9 +68,7 @@ export function NotionMultiSelect({
   const [isSortingKana, setIsSortingKana] = useState(false);
 
   // 選択された値を配列に変換（選択順を保持）
-  const selectedValues = value
-    ? value.split(",").map((v) => v.trim()).filter((v) => v)
-    : [];
+  const selectedValues = splitValues(value);
 
   const [isRenaming, setIsRenaming] = useState(false); // 名前の変更を保存中か
   const [checkingLabel, setCheckingLabel] = useState<string | null>(null); // 使用状況を確認中の選択肢
@@ -73,6 +79,7 @@ export function NotionMultiSelect({
   }, [value, showModal]);
   // 一覧を開くたびに変わる番号。通信中に開き直された一覧に、前の操作の続きを出さないために使う
   const openCount = useRef(0);
+  const valueAtOpen = useRef<string | null>(null); // 一覧を開いたときの選択。「キャンセル」で戻すために使う
   useEffect(() => {
     if (showModal) openCount.current += 1;
   }, [showModal]);
@@ -209,10 +216,11 @@ export function NotionMultiSelect({
       onOptionRenamed?.(oldLabel, newLabel);
 
       // 選択されていた場合は選択も更新（まとめた結果の重複は除く）
-      const currentValues = (latest.current.value ?? "").split(",").map((v) => v.trim()).filter((v) => v);
-      if (currentValues.includes(oldLabel)) {
-        const newValues = currentValues.map((v) => (v === oldLabel ? newLabel : v));
-        onValueChange([...new Set(newValues)].join(", "));
+      const renameIn = (current: string | null) =>
+        joinValues([...new Set(splitValues(current).map((v) => (v === oldLabel ? newLabel : v)))]);
+      valueAtOpen.current = renameIn(valueAtOpen.current);
+      if (splitValues(latest.current.value).includes(oldLabel)) {
+        onValueChange(renameIn(latest.current.value));
       }
     }
 
@@ -243,9 +251,9 @@ export function NotionMultiSelect({
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
 
     // 選択されていた場合は選択からも削除
-    const currentValues = (latest.current.value ?? "").split(",").map((v) => v.trim()).filter((v) => v);
+    const currentValues = splitValues(latest.current.value);
     if (currentValues.includes(label)) {
-      onValueChange(currentValues.filter((v) => v !== label).join(", ") || null);
+      onValueChange(joinValues(currentValues.filter((v) => v !== label)));
     }
   };
 
@@ -253,8 +261,34 @@ export function NotionMultiSelect({
     onValueChange(null);
   };
 
+  const handleOpen = () => {
+    valueAtOpen.current = value;
+    setShowModal(true);
+  };
+
+  // 選択も含めて、一覧を開いたときの状態に戻す（保存済みの名前の変更は残る）
+  const handleCancel = () => {
+    setTempOptions(options);
+    if (valueAtOpen.current !== value) onValueChange(valueAtOpen.current);
+    setShowModal(false);
+  };
+
+  // 枠の外を押すなどして閉じたとき。選び直した内容は残し、保存していない選択肢の追加・削除だけを取り消す
+  const handleDismiss = () => {
+    const has = (list: SelectOption[], label: string) => list.some((opt) => opt.label === label);
+    const kept = selectedValues.filter((v) => has(options, v) || !has(tempOptions, v));
+    const restored = splitValues(valueAtOpen.current).filter(
+      (v) => has(options, v) && !has(tempOptions, v) && !kept.includes(v)
+    );
+    const next = joinValues([...kept, ...restored]);
+    if (next !== joinValues(selectedValues)) onValueChange(next);
+    setTempOptions(options);
+    setShowModal(false);
+  };
+
   const handleConfirm = async () => {
     if (busy) return;
+    const opened = openCount.current;
     // 一覧を変更した場合は親コンポーネントが保存する。できなければ、開いたままにして変更を残す
     // （エラーの表示は親コンポーネントで行われる）
     if (tempOptions !== options) {
@@ -264,6 +298,7 @@ export function NotionMultiSelect({
       } finally {
         setIsSaving(false);
       }
+      if (openCount.current !== opened) return; // 保存中に閉じて、開き直された
     }
     setShowModal(false);
   };
@@ -333,7 +368,7 @@ export function NotionMultiSelect({
       </Text>
       <TouchableOpacity
         style={styles.selectButton}
-        onPress={() => setShowModal(true)}
+        onPress={handleOpen}
       >
         <View style={styles.selectedContainer}>
           {selectedOptions.length === 0 ? (
@@ -369,12 +404,12 @@ export function NotionMultiSelect({
         visible={showModal}
         transparent={true}
         animationType="fade"
-        onRequestClose={() => setShowModal(false)}
+        onRequestClose={handleDismiss}
       >
         <TouchableOpacity
           style={styles.modalOverlay}
           activeOpacity={1}
-          onPress={() => setShowModal(false)}
+          onPress={handleDismiss}
         >
           <View
             style={styles.modalContent}
@@ -608,10 +643,7 @@ export function NotionMultiSelect({
             <View style={styles.buttonRow}>
               <TouchableOpacity
                 style={styles.cancelButton}
-                onPress={() => {
-                  setTempOptions(options);
-                  setShowModal(false);
-                }}
+                onPress={handleCancel}
               >
                 <Text style={styles.cancelButtonText}>キャンセル</Text>
               </TouchableOpacity>
