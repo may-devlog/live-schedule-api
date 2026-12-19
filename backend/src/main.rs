@@ -4,6 +4,7 @@ mod share_moderation;
 mod billing_attempts;
 mod option_rename;
 mod option_usage;
+mod status_group;
 
 #[allow(unused_imports)]
 use axum::{
@@ -1392,7 +1393,8 @@ struct Schedule {
     travel_cost: Option<i32>, // = Total fare + Stay fee
     total_cost: Option<i32>,  // = Ticket fee + Drink fee + Other + Travel cost
 
-    status: String, // "Canceled" / "Pending" / "Keep" / "Done"
+    status: String,
+    is_canceled: bool, // statusが「キャンセル」の枠の選択肢か
 
     // Relation：他のライブ（自己リレーション）
     related_schedule_ids: Vec<i32>,
@@ -1672,6 +1674,7 @@ struct PublicSchedule {
     status: String,
     related_schedule_ids: Vec<String>, // 関連スケジュールのpublic_id
     is_public: bool,
+    is_canceled: bool, // statusが「キャンセル」の枠の選択肢か
     travel_sharing_enabled: bool,
 }
 
@@ -1819,7 +1822,7 @@ struct SharedStayRow {
 
 // ====== Row → API 用への変換 ======
 
-fn row_to_schedule(row: ScheduleRow) -> Schedule {
+fn row_to_schedule(row: ScheduleRow, is_canceled: bool) -> Schedule {
     // date + start から datetime を生成
     let datetime = if let (Some(date), Some(start)) = (&row.date, &row.start) {
         // date: "YYYY-MM-DD", start: "HH:MM"
@@ -1867,6 +1870,7 @@ fn row_to_schedule(row: ScheduleRow) -> Schedule {
         travel_cost: row.travel_cost,
         total_cost: row.total_cost,
         status: row.status,
+        is_canceled,
         // related_schedule_idsをJSONからパース
         related_schedule_ids: row.related_schedule_ids
             .as_ref()
@@ -1947,7 +1951,11 @@ async fn resolve_schedule_public_ids(pool: &Pool<Sqlite>, ids: &[i32]) -> Vec<St
     result
 }
 
-async fn row_to_public_schedule(pool: &Pool<Sqlite>, row: PublicScheduleRow) -> PublicSchedule {
+async fn row_to_public_schedule(
+    pool: &Pool<Sqlite>,
+    row: PublicScheduleRow,
+    is_canceled: bool,
+) -> PublicSchedule {
     let datetime = if let (Some(date), Some(start)) = (&row.date, &row.start) {
         format!("{}T{}:00Z", date, start)
             .parse::<DateTime<Utc>>()
@@ -1998,6 +2006,7 @@ async fn row_to_public_schedule(pool: &Pool<Sqlite>, row: PublicScheduleRow) -> 
         status: row.status,
         related_schedule_ids,
         is_public: row.is_public != 0,
+        is_canceled,
         travel_sharing_enabled: true,
     }
 }
@@ -4909,9 +4918,21 @@ async fn get_shared_schedules(
         })?;
 
         eprintln!("[GetSharedSchedules] Found {} schedules with is_public = 1", rows.len());
+        let canceled = status_group::canceled_schedule_ids(&pool, Some(user_id), None)
+            .await
+            .map_err(|e| {
+                eprintln!("[GetSharedSchedules] Failed to check canceled status: {}", e);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "Database error".to_string(),
+                    }),
+                )
+            })?;
         let mut schedules = Vec::with_capacity(rows.len());
         for row in rows {
-            let schedule = row_to_public_schedule(&pool, row).await;
+            let is_canceled = canceled.contains(&row.id);
+            let schedule = row_to_public_schedule(&pool, row, is_canceled).await;
             schedules.push(apply_travel_sharing(schedule, travel_sharing_enabled != 0));
         }
         Ok(Json(schedules))
@@ -5005,7 +5026,19 @@ async fn get_shared_schedule(
         })?;
 
         if let Some(schedule_row) = row {
-            let schedule = row_to_public_schedule(&pool, schedule_row).await;
+            let canceled = status_group::canceled_schedule_ids(&pool, Some(user_id), Some(schedule_row.id))
+                .await
+                .map_err(|e| {
+                    eprintln!("[GetSharedSchedule] Failed to check canceled status: {}", e);
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            error: "Database error".to_string(),
+                        }),
+                    )
+                })?;
+            let is_canceled = canceled.contains(&schedule_row.id);
+            let schedule = row_to_public_schedule(&pool, schedule_row, is_canceled).await;
             Ok(Json(apply_travel_sharing(schedule, travel_sharing_enabled != 0)))
         } else {
             Err((
@@ -5134,7 +5167,24 @@ async fn list_schedules(
         )
     })?;
 
-    let mut schedules: Vec<Schedule> = rows.into_iter().map(row_to_schedule).collect();
+    let canceled = status_group::canceled_schedule_ids(&pool, Some(user.user_id as i64), None)
+        .await
+        .map_err(|e| {
+            eprintln!("[ListSchedules] Failed to check canceled status: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                }),
+            )
+        })?;
+    let mut schedules: Vec<Schedule> = rows
+        .into_iter()
+        .map(|row| {
+            let is_canceled = canceled.contains(&row.id);
+            row_to_schedule(row, is_canceled)
+        })
+        .collect();
 
     if let Some(year) = params.year {
         schedules = schedules
@@ -5146,7 +5196,7 @@ async fn list_schedules(
     if params.include_canceled != Some(true) {
         schedules = schedules
             .into_iter()
-            .filter(|s| s.status != "Canceled")
+            .filter(|s| !s.is_canceled)
             .collect();
     }
 
@@ -5209,7 +5259,7 @@ async fn list_upcoming(
           created_at,
           updated_at
         FROM schedules
-        WHERE status != 'Canceled' AND user_id = ?
+        WHERE user_id = ?
         "#,
     )
     .bind(user.user_id)
@@ -5255,7 +5305,7 @@ async fn list_upcoming(
           created_at,
           updated_at
         FROM schedules
-        WHERE status != 'Canceled' AND user_id = ?
+        WHERE user_id = ?
         "#,
     )
     .bind(user.user_id)
@@ -5263,7 +5313,14 @@ async fn list_upcoming(
     .await
     .expect("failed to fetch schedules");
 
-    let mut schedules: Vec<Schedule> = rows.into_iter().map(row_to_schedule).collect();
+    let canceled = status_group::canceled_schedule_ids(&pool, Some(user.user_id as i64), None)
+        .await
+        .expect("failed to check canceled schedules");
+    let mut schedules: Vec<Schedule> = rows
+        .into_iter()
+        .filter(|row| !canceled.contains(&row.id))
+        .map(|row| row_to_schedule(row, false))
+        .collect();
 
     let now = Utc::now();
     schedules = schedules
@@ -5495,7 +5552,19 @@ async fn create_schedule(
         )
     })?;
 
-    let schedule = row_to_schedule(row);
+    let canceled = status_group::canceled_schedule_ids(&pool, Some(user.user_id as i64), Some(row.id))
+        .await
+        .map_err(|e| {
+            eprintln!("[CreateSchedule] Failed to check canceled status: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                }),
+            )
+        })?;
+    let is_canceled = canceled.contains(&row.id);
+    let schedule = row_to_schedule(row, is_canceled);
     
     // 双方向リレーションを更新
     // 新規作成時は、related_schedule_idsに含まれるスケジュールに対して、このスケジュールを追加
@@ -5801,7 +5870,19 @@ async fn update_schedule(
         )
     })?;
 
-    let schedule = row_to_schedule(row);
+    let canceled = status_group::canceled_schedule_ids(&pool, Some(user.user_id as i64), Some(row.id))
+        .await
+        .map_err(|e| {
+            eprintln!("[UpdateSchedule] Failed to check canceled status: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                }),
+            )
+        })?;
+    let is_canceled = canceled.contains(&row.id);
+    let schedule = row_to_schedule(row, is_canceled);
     
     // 双方向リレーションを更新
     // 追加されたIDに対して、このスケジュールを追加
@@ -6264,10 +6345,14 @@ async fn list_public_schedules(
         .expect("failed to fetch public schedules")
     };
 
+    let canceled = status_group::canceled_schedule_ids(&pool, None, None)
+        .await
+        .expect("failed to check canceled schedules");
     let mut schedules = Vec::with_capacity(rows.len());
     for row in rows {
+        let is_canceled = canceled.contains(&row.id);
         let travel_sharing_enabled = travel_sharing_enabled_for_schedule(&pool, row.id).await;
-        let schedule = row_to_public_schedule(&pool, row).await;
+        let schedule = row_to_public_schedule(&pool, row, is_canceled).await;
         schedules.push(apply_travel_sharing(schedule, travel_sharing_enabled));
     }
 
@@ -6281,7 +6366,7 @@ async fn list_public_schedules(
     if params.include_canceled != Some(true) {
         schedules = schedules
             .into_iter()
-            .filter(|s| s.status != "Canceled")
+            .filter(|s| !s.is_canceled)
             .collect();
     }
 
@@ -6372,7 +6457,11 @@ async fn get_public_schedule(
     };
 
     let travel_sharing_enabled = travel_sharing_enabled_for_schedule(&pool, row.id).await;
-    let schedule = row_to_public_schedule(&pool, row).await;
+    let is_canceled = status_group::canceled_schedule_ids(&pool, None, Some(row.id))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .contains(&row.id);
+    let schedule = row_to_public_schedule(&pool, row, is_canceled).await;
     Ok(Json(apply_travel_sharing(schedule, travel_sharing_enabled)))
 }
 
@@ -7666,7 +7755,7 @@ async fn save_select_options(
     user: AuthenticatedUser,
     Path(option_type): Path<String>,
     Extension(pool): Extension<Pool<Sqlite>>,
-    Json(payload): Json<SelectOptionsRequest>,
+    Json(mut payload): Json<SelectOptionsRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     // DISABLE_AUTHが有効な場合、データベースから実際のユーザーIDを取得
     let actual_user_id = if std::env::var("DISABLE_AUTH").is_ok() {
@@ -7693,6 +7782,28 @@ async fn save_select_options(
     eprintln!("[SaveSelectOptions] User ID (i32): {}, User ID (i64): {}, Option Type: {}, Options Count: {}", 
         actual_user_id, user_id_i64, option_type, payload.options.len());
     
+    if option_type == "statuses" {
+        let saved: Option<(String,)> = sqlx::query_as(
+            "SELECT options_json FROM select_options WHERE user_id = ? AND option_type = ?",
+        )
+        .bind(user_id_i64)
+        .bind(&option_type)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| {
+            eprintln!("[SaveSelectOptions] Failed to check canceled status: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                }),
+            )
+        })?;
+        if let Some((saved_json,)) = saved {
+            status_group::keep_saved_groups(&mut payload.options, &saved_json);
+        }
+    }
+
     let options_json = serde_json::to_string(&payload.options)
         .map_err(|e| {
             eprintln!("[SaveSelectOptions] Failed to serialize options: {}", e);
@@ -8073,7 +8184,7 @@ async fn save_stay_select_options(
     user: AuthenticatedUser,
     Path(option_type): Path<String>,
     Extension(pool): Extension<Pool<Sqlite>>,
-    Json(payload): Json<SelectOptionsRequest>,
+    Json(mut payload): Json<SelectOptionsRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let option_type = normalize_stay_option_type(&option_type)
         .ok_or_else(invalid_stay_option_type)?;
@@ -8095,6 +8206,28 @@ async fn save_stay_select_options(
     };
     
     let user_id_i64 = actual_user_id as i64;
+    if option_type == "STATUS" {
+        let saved: Option<(String,)> = sqlx::query_as(
+            "SELECT options_json FROM stay_select_options WHERE user_id = ? AND option_type = ?",
+        )
+        .bind(user_id_i64)
+        .bind(&option_type)
+        .fetch_optional(&pool)
+        .await
+        .map_err(|e| {
+            eprintln!("[SaveStaySelectOptions] Failed to check canceled status: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: "Database error".to_string(),
+                }),
+            )
+        })?;
+        if let Some((saved_json,)) = saved {
+            status_group::keep_saved_groups(&mut payload.options, &saved_json);
+        }
+    }
+
     let options_json = serde_json::to_string(&payload.options)
         .map_err(|_| {
             (
@@ -8722,14 +8855,19 @@ async fn check_deadline_notifications(pool: &Pool<Sqlite>) -> Result<(), Box<dyn
         INNER JOIN schedules s ON st.schedule_id = s.id
         WHERE st.deadline IS NOT NULL
           AND st.deadline != ''
-          AND st.status != 'Canceled'
           AND s.user_id IS NOT NULL
         "#
     )
     .fetch_all(pool)
     .await?;
 
+    // ステータスが「キャンセル」の枠の宿泊には通知しない
+    let canceled_stays = status_group::canceled_stay_ids(pool).await?;
+
     for (stay_id, schedule_id, user_id, hotel_name, deadline_str, schedule_title, schedule_user_seq) in stays {
+        if canceled_stays.contains(&stay_id) {
+            continue;
+        }
         // 画面の日時形式は日本時間、RFC3339形式は含まれるオフセットに従って解釈する。
         let Some(deadline) = parse_jst_datetime(&deadline_str) else {
             eprintln!("[DEADLINE_CHECK] Failed to parse deadline: {}", deadline_str);

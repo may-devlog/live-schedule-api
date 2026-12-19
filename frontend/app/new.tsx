@@ -23,6 +23,7 @@ import {
   loadSelectOptions,
   saveSelectOptions,
 } from "../utils/select-options-storage";
+import { getInitialStatus, getStatusToSave } from "../utils/status-group";
 import { useAuth } from "@/contexts/AuthContext";
 import { AppHeader, PublicFooter } from "../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../contexts/ThemeContext";
@@ -92,6 +93,7 @@ export default function NewScheduleScreen() {
       setTargets(targetsData); // TargetはLineupの選択肢を読み込む（編集不可）
       setSellers(sellersData);
       setStatuses(statusesData);
+      setStatus((current) => current ?? getInitialStatus(statusesData, "live"));
       setGroups(groupsData);
       setOptionsLoaded(true);
     };
@@ -233,7 +235,7 @@ export default function NewScheduleScreen() {
   const [ticketFee, setTicketFee] = useState("");
   const [drinkFee, setDrinkFee] = useState("");
   const [other, setOther] = useState("");
-  const [status, setStatus] = useState<string | null>("Pending");
+  const [status, setStatus] = useState<string | null>(null); // 選択肢の読み込み後に初期値を入れる
   const [relatedScheduleIds, setRelatedScheduleIds] = useState<number[]>([]);
 
   const [submitting, setSubmitting] = useState(false);
@@ -302,6 +304,14 @@ export default function NewScheduleScreen() {
       return;
     }
 
+    const statusToSave = getStatusToSave(status, statuses, optionsLoaded, "live");
+    if (!statusToSave) {
+      const message = "ステータスを選択してください。";
+      if (Platform.OS === "web") window.alert(message);
+      else Alert.alert("必須項目", message);
+      return;
+    }
+
     const payload = {
       title: title.trim(),
       group: group || null, // 未選択の場合はnull（未入力時はtitleを使用）
@@ -319,7 +329,7 @@ export default function NewScheduleScreen() {
       ticket_fee: ticketFeeNum ?? null,
       drink_fee: drinkFeeNum ?? null,
       other: otherNum,
-      status: status || "Pending",
+      status: statusToSave,
       related_schedule_ids: relatedScheduleIds.length > 0 ? relatedScheduleIds : null,
       is_public: true, // デフォルトは公開
     };

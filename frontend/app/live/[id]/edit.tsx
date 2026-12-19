@@ -25,6 +25,7 @@ import {
   loadSelectOptions,
   saveSelectOptions,
 } from "../../../utils/select-options-storage";
+import { getStatusToSave } from "../../../utils/status-group";
 import { AppHeader, PublicFooter } from "../../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../../contexts/ThemeContext";
 
@@ -277,6 +278,14 @@ export default function EditScheduleScreen() {
       return;
     }
 
+    const statusToSave = getStatusToSave(status, statuses, optionsLoaded, "live");
+    if (!statusToSave) {
+      const message = "ステータスを選択してください。";
+      if (Platform.OS === "web") window.alert(message);
+      else Alert.alert("必須項目", message);
+      return;
+    }
+
     const payload = {
       title: title.trim(),
       group: group || null, // 未選択の場合はnull（未入力時はtitleを使用）
@@ -294,7 +303,7 @@ export default function EditScheduleScreen() {
       ticket_fee: ticketFeeNum ?? null,
       drink_fee: drinkFeeNum ?? null,
       other: otherNum,
-      status: status || "Pending",
+      status: statusToSave,
       related_schedule_ids: relatedScheduleIds,
       is_public: isPublic,
     };

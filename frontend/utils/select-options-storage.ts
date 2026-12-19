@@ -1,6 +1,7 @@
 // 選択肢の永続化ユーティリティ
 // AsyncStorageを動的インポートで循環依存を回避
 import type { SelectOption } from "../types/select-option";
+import { normalizeStatusOptions } from "./status-group";
 // 動的インポートで循環依存を回避（authenticatedFetch, getApiUrl）
 
 // 色の決定ロジックを関数内に移動してモジュール読み込み時の実行を回避
@@ -127,7 +128,7 @@ const DEFAULT_AREAS = [
 ];
 const DEFAULT_TARGETS: string[] = [];
 const DEFAULT_SELLERS = ["チケットぴあ", "イープラス", "ローチケ", "その他"];
-const DEFAULT_STATUSES = ["Canceled", "Pending", "Keep", "Done"];
+const DEFAULT_STATUSES = ["Pending", "Keep", "Done", "Canceled"];
 const DEFAULT_TRANSPORTATIONS = ["✈️ 飛行機", "🚄 新幹線", "🚅 特急", "🚃 在来線", "🚌 バス", "🚗 車", "🚕 タクシー", "その他"];
 const DEFAULT_GROUPS: string[] = [];
 
@@ -175,15 +176,12 @@ export function getDefaultOptions(
       };
     });
   }
-  return optionsWithOrder;
+  return key === "STATUSES" ? normalizeStatusOptions(optionsWithOrder, "live") : optionsWithOrder;
 }
 
 // 宿泊ステータスのデフォルト選択肢を取得する関数（ライブ側と違いPendingは含まない）
 export function getDefaultStayStatusOptions(): SelectOption[] {
-  return stringArrayToOptions(["Canceled", "Keep", "Done"]).map((opt, index) => ({
-    ...opt,
-    order: index,
-  }));
+  return normalizeStatusOptions(stringArrayToOptions(["Keep", "Done", "Canceled"]), "stay");
 }
 
 // データベースの選択肢にデフォルト選択肢の色情報のみを補完する関数
@@ -216,6 +214,14 @@ function mergeOptionsWithDefaults(
 export async function loadSelectOptions(
   key: keyof typeof STORAGE_KEYS,
   shareId?: string // 共有ページ用のshare_id（オプション）
+): Promise<SelectOption[]> {
+  const options = await loadStoredSelectOptions(key, shareId);
+  return key === "STATUSES" ? normalizeStatusOptions(options, "live") : options;
+}
+
+async function loadStoredSelectOptions(
+  key: keyof typeof STORAGE_KEYS,
+  shareId?: string
 ): Promise<SelectOption[]> {
   const defaultOptions = getDefaultOptions(key);
   // 動的インポートで循環依存を回避
@@ -466,6 +472,14 @@ export async function loadSelectOptions(
 export async function loadStaySelectOptions(
   key: keyof typeof STAY_STORAGE_KEYS,
   shareId?: string // 共有ページ用のshare_id（オプション）
+): Promise<SelectOption[]> {
+  const options = await loadStoredStaySelectOptions(key, shareId);
+  return key === "STATUS" ? normalizeStatusOptions(options, "stay") : options;
+}
+
+async function loadStoredStaySelectOptions(
+  key: keyof typeof STAY_STORAGE_KEYS,
+  shareId?: string
 ): Promise<SelectOption[]> {
   // 動的インポートで循環依存を回避
   const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;

@@ -1,0 +1,67 @@
+// ステータスの選択肢を分ける4つの枠（保留・予約済み・終了・キャンセル）の共通処理
+import type { SelectOption, StatusGroup } from "../types/select-option";
+import { sortByOrder } from "../types/select-option";
+
+// ライブと宿泊では使う枠が異なる（宿泊に「保留」は無い）
+export type StatusKind = "live" | "stay";
+
+export const STATUS_GROUP_LABELS: Record<StatusGroup, string> = {
+  pending: "保留",
+  booked: "予約済み",
+  done: "終了",
+  canceled: "キャンセル",
+};
+
+const STATUS_GROUPS: Record<StatusKind, StatusGroup[]> = {
+  live: ["pending", "booked", "done", "canceled"],
+  stay: ["booked", "done", "canceled"],
+};
+
+// 枠が保存されていない選択肢は、名前から枠を判断する
+const GROUP_BY_LABEL: Record<string, StatusGroup> = {
+  Pending: "pending",
+  Keep: "booked",
+  Done: "done",
+  Canceled: "canceled",
+};
+
+export function getStatusGroups(kind: StatusKind): StatusGroup[] {
+  return STATUS_GROUPS[kind];
+}
+
+// 選択肢の枠を返す。判断できない場合は先頭の枠（ライブは保留、宿泊は予約済み）
+export function getStatusGroup(option: SelectOption, kind: StatusKind): StatusGroup {
+  const groups = STATUS_GROUPS[kind];
+  const group = option.group ?? GROUP_BY_LABEL[option.label];
+  return group && groups.includes(group) ? group : groups[0];
+}
+
+// すべての選択肢に枠を設定し、枠の順・枠の中の並び順でorderを0から振り直す
+export function normalizeStatusOptions(options: SelectOption[], kind: StatusKind): SelectOption[] {
+  const sorted = sortByOrder(options).map((opt) => ({ ...opt, group: getStatusGroup(opt, kind) }));
+  return STATUS_GROUPS[kind]
+    .flatMap((group) => sorted.filter((opt) => opt.group === group))
+    .map((opt, i) => ({ ...opt, order: i }));
+}
+
+// 新規作成時の初期値。先頭の枠にある最初の選択肢（枠が空ならnull）
+export function getInitialStatus(options: SelectOption[], kind: StatusKind): string | null {
+  const first = normalizeStatusOptions(options, kind)[0];
+  return first && first.group === STATUS_GROUPS[kind][0] ? first.label : null;
+}
+
+// 一覧や共有ページで隠すライブか。is_canceledを返さない古いサーバーでは名前で判断する
+export function isCanceledSchedule(schedule: { status: string; is_canceled?: boolean }): boolean {
+  return schedule.is_canceled ?? schedule.status === "Canceled";
+}
+
+// 保存するステータスを返す。未選択なら初期値を使い、それも無ければnull（選択してもらう必要がある）
+export function getStatusToSave(
+  status: string | null,
+  options: SelectOption[],
+  optionsLoaded: boolean,
+  kind: StatusKind
+): string | null {
+  if (status) return status;
+  return optionsLoaded ? getInitialStatus(options, kind) : kind === "live" ? "Pending" : "Keep";
+}

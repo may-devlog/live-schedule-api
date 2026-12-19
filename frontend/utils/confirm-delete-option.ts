@@ -32,7 +32,7 @@ type OptionUsage = { count: number; hidden: number };
 const USAGE_TIMEOUT_MS = 8000;
 
 // 確認できなかった場合はnullを返す
-async function fetchUsage(column: OptionUsageColumn, label: string): Promise<OptionUsage | null> {
+export async function fetchUsage(column: OptionUsageColumn, label: string): Promise<OptionUsage | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<never>((_, reject) => {

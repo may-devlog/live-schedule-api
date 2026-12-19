@@ -1,8 +1,12 @@
 // 選択肢の型定義（色情報付き）
+// ステータスの選択肢を分ける枠。扱いはutils/status-group.tsにまとめている
+export type StatusGroup = "pending" | "booked" | "done" | "canceled";
+
 export type SelectOption = {
   label: string;
   color?: string; // カラーコード（例: "#FF5733"）
   order?: number; // 並び順（カスタム順の場合に使用）
+  group?: StatusGroup; // ステータスの枠（ステータス以外では使わない）
 };
 
 // 選択肢のデフォルト色（Notion風の薄いパステルカラー）
@@ -224,14 +228,21 @@ export function findMissingDefaults(
 }
 
 // 選択肢の名前と色を変更する。変更後の名前の選択肢が既にある場合は、そちらに色を反映して1つにまとめる
+// groupを渡すとステータスの枠も変更する（移動先の枠では末尾になる。まとめる場合は、まとめる先の枠のまま）
 export function editOption(
   options: SelectOption[],
   from: string,
   to: string,
-  color: string
+  color: string,
+  group?: StatusGroup
 ): SelectOption[] {
   const isMerge = from !== to && options.some((opt) => opt.label === to);
   return options
     .filter((opt) => !(isMerge && opt.label === from))
-    .map((opt) => (opt.label === (isMerge ? to : from) ? { ...opt, label: to, color } : opt));
+    .map((opt) => {
+      if (opt.label !== (isMerge ? to : from)) return opt;
+      const edited = { ...opt, label: to, color };
+      if (isMerge || !group || group === opt.group) return edited;
+      return { ...edited, group, order: options.length };
+    });
 }

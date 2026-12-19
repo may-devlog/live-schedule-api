@@ -22,6 +22,7 @@ import {
   loadStaySelectOptions,
   saveStaySelectOptions,
 } from "../../../utils/select-options-storage";
+import { getStatusToSave } from "../../../utils/status-group";
 import { AppHeader, PublicFooter } from "../../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../../contexts/ThemeContext";
 
@@ -93,11 +94,12 @@ export default function EditStayScreen() {
   }, []);
 
   const handleStatusesChange = async (newStatuses: SelectOption[]) => {
-    setStatuses(newStatuses);
     try {
       await saveStaySelectOptions("STATUS", newStatuses);
+      setStatuses(newStatuses);
     } catch (error) {
       console.error("Error saving stay statuses:", error);
+      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
     }
   };
 
@@ -301,6 +303,14 @@ export default function EditStayScreen() {
       return;
     }
 
+    const statusToSave = getStatusToSave(status, statuses, optionsLoaded, "stay");
+    if (!statusToSave) {
+      const message = "ステータスを選択してください。";
+      if (Platform.OS === "web") window.alert(message);
+      else Alert.alert("必須項目", message);
+      return;
+    }
+
     const payload = {
       schedule_id: scheduleId,
       check_in: checkIn,
@@ -311,7 +321,7 @@ export default function EditStayScreen() {
       breakfast_flag: breakfastFlag,
       deadline: deadline || null,
       penalty: penaltyNum ?? null,
-      status: status || "Keep",
+      status: statusToSave,
     };
 
     try {

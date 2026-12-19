@@ -12,9 +12,6 @@ use sqlx::{Pool, Sqlite};
 
 use crate::{AuthenticatedUser, ErrorResponse};
 
-// 中止の判定（一覧での非表示、通知の停止など）に使っている名前
-const CANCELED: &str = "Canceled";
-
 #[derive(Debug, Deserialize)]
 pub struct RenameRequest {
     from: String,
@@ -78,9 +75,6 @@ fn validate(name: &str, from: &str, to: &str, options: &[serde_json::Value]) -> 
     }
     if name == "targets" && to.contains(',') {
         return Err("Option name must not contain a comma");
-    }
-    if matches!(name, "statuses" | "stay_status") && from == CANCELED {
-        return Err("This status cannot be renamed");
     }
     Ok(())
 }
@@ -262,8 +256,6 @@ mod tests {
         let options = [serde_json::json!({"label": "Z"})];
         assert!(validate("categories", "A", "Z", &options).is_ok());
         assert!(validate("categories", "A", "Y", &options).is_err());
-        assert!(validate("statuses", "Canceled", "Z", &options).is_err());
-        assert!(validate("stay_status", "Canceled", "Z", &options).is_err());
         let comma = [serde_json::json!({"label": "Y,Z"})];
         assert!(validate("targets", "A", "Y,Z", &comma).is_err());
         assert!(validate("categories", "A", "Y,Z", &comma).is_ok());

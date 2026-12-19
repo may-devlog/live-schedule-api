@@ -21,6 +21,7 @@ import {
   loadStaySelectOptions,
   saveStaySelectOptions,
 } from "../../utils/select-options-storage";
+import { getInitialStatus, getStatusToSave } from "../../utils/status-group";
 import { useEffect } from "react";
 import { NotionRelation } from "../../components/notion-relation";
 import type { Schedule } from "../HomeScreen";
@@ -85,6 +86,7 @@ export default function NewStayScreen() {
 
       const statusesData = await loadStayStatuses();
       setStatuses(statusesData);
+      setStatus((current) => current ?? getInitialStatus(statusesData, "stay"));
       setOptionsLoaded(true);
       
       // Website選択肢を取得
@@ -199,11 +201,12 @@ export default function NewStayScreen() {
   }, [scheduleId, copyFrom, allSchedules]); // checkInを依存配列から削除して無限ループを防ぐ
 
   const handleStatusesChange = async (newStatuses: SelectOption[]) => {
-    setStatuses(newStatuses);
     try {
       await saveStaySelectOptions("STATUS", newStatuses);
+      setStatuses(newStatuses);
     } catch (error) {
       console.error("Error saving stay statuses:", error);
+      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
     }
   };
 
@@ -309,7 +312,7 @@ export default function NewStayScreen() {
   const [deadline, setDeadline] = useState<string | null>(null);
   const [deadlineError, setDeadlineError] = useState<string | null>(null);
   const [penalty, setPenalty] = useState("");
-  const [status, setStatus] = useState<string | null>("Keep");
+  const [status, setStatus] = useState<string | null>(null); // 選択肢の読み込み後に初期値を入れる
   const [submitting, setSubmitting] = useState(false);
   const isInitialLoad = useRef(true);
   const deadlineManuallySet = useRef(false); // ユーザーが手動で設定したかどうか
@@ -346,6 +349,14 @@ export default function NewStayScreen() {
       return;
     }
 
+    const statusToSave = getStatusToSave(status, statuses, optionsLoaded, "stay");
+    if (!statusToSave) {
+      const message = "ステータスを選択してください。";
+      if (Platform.OS === "web") window.alert(message);
+      else Alert.alert("必須項目", message);
+      return;
+    }
+
     const payload = {
       schedule_id: Number(scheduleId),
       check_in: checkIn,
@@ -356,7 +367,7 @@ export default function NewStayScreen() {
       breakfast_flag: breakfastFlag,
       deadline: deadline || null,
       penalty: penaltyNum ?? null,
-      status: status || "Keep",
+      status: statusToSave,
     };
 
     try {

@@ -36,13 +36,6 @@ export async function renameOption(params: {
   isMerge: boolean; // 変更後の名前の選択肢が既にあり、1つにまとめる場合
 }): Promise<boolean> {
   const { column, from, to, options, isMerge } = params;
-  if ((column === "STATUSES" || column === "STAY_STATUS") && from === "Canceled") {
-    notify(
-      "名前を変更できません",
-      "「Canceled」は中止かどうかの判定に使われているため、名前を変更できません。色は変更できます。"
-    );
-    return false;
-  }
   if (column === "TARGETS" && to.includes(",")) {
     notify("名前を変更できません", "名前に「,」は使えません。");
     return false;

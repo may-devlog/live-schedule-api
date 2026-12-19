@@ -24,6 +24,7 @@ import { authenticatedFetch, getApiUrl } from '../../utils/api';
 import { fetchAreaColors } from '../../utils/fetch-area-colors';
 import { getOptionColorSync } from '../../utils/get-option-color';
 import { fetchProfile } from '../../utils/profile-request';
+import { isCanceledSchedule } from '../../utils/status-group';
 import type { Schedule } from '../HomeScreen';
 
 function nextDateDisplay(raw: string) {
@@ -68,7 +69,7 @@ export default function SharedScheduleScreen({ authenticated = false }: Schedule
         throw new Error(message);
       }
       const data: Schedule[] = await res.json();
-      const visible = data.filter((schedule) => schedule.status !== 'Canceled');
+      const visible = data.filter((schedule) => !isCanceledSchedule(schedule));
       setSchedules(visible);
 
       const now = Date.now();

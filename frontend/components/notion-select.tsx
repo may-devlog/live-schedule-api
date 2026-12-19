@@ -1,5 +1,5 @@
 // Notion風のSelectコンポーネント（項目追加・色設定機能付き）
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import {
   View,
   Text,
@@ -14,11 +14,19 @@ import {
 } from "react-native";
 import { NotionTag } from "./notion-tag";
 import { ColorPicker } from "./color-picker";
-import type { SelectOption } from "../types/select-option";
+import type { SelectOption, StatusGroup } from "../types/select-option";
 import { appendOption, editOption, findMissingDefaults, moveOption, sortByOrder } from "../types/select-option";
 import { sortByKanaOrder } from "../utils/kana-reading";
 import { confirmDeleteOption, type OptionUsageColumn } from "../utils/confirm-delete-option";
 import { renameOption } from "../utils/rename-option";
+import { confirmCanceledChange } from "../utils/confirm-status-group";
+import {
+  getStatusGroup,
+  getStatusGroups,
+  normalizeStatusOptions,
+  STATUS_GROUP_LABELS,
+  type StatusKind,
+} from "../utils/status-group";
 // 動的インポートで循環依存を回避
 type SaveFunction = (key: string, options: SelectOption[], sortOrder?: string) => Promise<void>;
 type LoadSortOrderFunction = (key: string) => Promise<string>;
@@ -152,9 +160,9 @@ type NotionSelectProps = {
 export function NotionSelect({
   label,
   value,
-  options,
+  options: optionsProp,
   onValueChange,
-  onOptionsChange,
+  onOptionsChange: onOptionsChangeProp,
   placeholder = "選択してください",
   required = false,
   isPrefecture = false,
@@ -164,6 +172,21 @@ export function NotionSelect({
   stayOptionType,
   defaultOptions,
 }: NotionSelectProps) {
+  // ステータスの場合のみ、選択肢を枠（保留・予約済みなど）に分けて扱う
+  const statusKind: StatusKind | null =
+    optionType === "STATUSES" ? "live" : stayOptionType === "STATUS" ? "stay" : null;
+  const options = useMemo(
+    () =>
+      statusKind && Array.isArray(optionsProp)
+        ? normalizeStatusOptions(optionsProp, statusKind)
+        : optionsProp,
+    [optionsProp, statusKind]
+  );
+  const onOptionsChange =
+    onOptionsChangeProp && statusKind
+      ? (updated: SelectOption[]) => onOptionsChangeProp(normalizeStatusOptions(updated, statusKind))
+      : onOptionsChangeProp;
+  const [formGroup, setFormGroup] = useState<StatusGroup | null>(null); // 追加・編集フォームで選んだ枠
   const [modalVisible, setModalVisible] = useState(false);
   const [newOptionText, setNewOptionText] = useState("");
   const [isKanaOrder, setIsKanaOrder] = useState(false); // 五十音順かどうか
@@ -286,10 +309,12 @@ export function NotionSelect({
         // 都道府県の場合はデフォルト色を取得するが、ユーザーが選択した色を使用可能
         // カテゴリ、Transportation、その他もユーザーが選択した色を使用
         color: newOptionColor,
+        ...(statusKind && { group: formGroup ?? getStatusGroups(statusKind)[0] }),
       };
       onOptionsChange(appendOption(options, newOption)); // 最後に追加
       onValueChange(newOptionText.trim());
       setNewOptionText("");
+      setFormGroup(null);
       // カテゴリの場合はデフォルト色を取得、それ以外は空文字列から取得
       const defaultColor = isCategory
         ? getDefaultColorForLabel("", false, true)
@@ -301,6 +326,7 @@ export function NotionSelect({
 
   const handleEditOption = (index: number) => {
     setEditingOptionIndex(index);
+    setFormGroup(statusKind ? getStatusGroup(options[index], statusKind) : null);
     setNewOptionText(options[index].label);
     // 既存の色がある場合はそれを使用、ない場合はデフォルト色を取得
     const existingColor = options[index].color;
@@ -325,7 +351,20 @@ export function NotionSelect({
     const newLabel = newOptionText.trim();
     if (editingOptionIndex === null || !newLabel || !onOptionsChange || isRenaming) return;
     const oldLabel = options[editingOptionIndex].label;
-    const updatedOptions = editOption(options, oldLabel, newLabel, newOptionColor);
+    const updatedOptions = editOption(options, oldLabel, newLabel, newOptionColor, formGroup ?? undefined);
+
+    // 「キャンセル」の枠に入る、または枠から出る場合は、使用中のデータへの影響を確認する
+    if (statusKind) {
+      const updated = updatedOptions.find((opt) => opt.label === newLabel);
+      const wasCanceled = options[editingOptionIndex].group === "canceled";
+      const toCanceled = updated?.group === "canceled";
+      if (wasCanceled !== toCanceled) {
+        setIsRenaming(true);
+        const confirmed = await confirmCanceledChange({ kind: statusKind, label: oldLabel, toCanceled });
+        setIsRenaming(false);
+        if (!confirmed) return;
+      }
+    }
 
     // 名前が変わる場合は、登録済みのデータも合わせて変更する
     if (newLabel !== oldLabel && usageColumn) {
@@ -346,6 +385,7 @@ export function NotionSelect({
       onValueChange(newLabel);
     }
     setEditingOptionIndex(null);
+    setFormGroup(null);
     setNewOptionText("");
     // カテゴリの場合はデフォルト色を取得、それ以外は空文字列から取得
     // Transportationの場合はデフォルトで薄いグレー
@@ -423,17 +463,15 @@ export function NotionSelect({
   };
 
   // 並び替えボタンのハンドラー
-  const handleMoveUp = (index: number) => {
-    const option = displayedOptions[index];
-    if (!option || !onOptionsChange) return;
+  const handleMoveUp = (option: SelectOption) => {
+    if (!onOptionsChange) return;
     const updatedOptions = moveOption(options, option.label, -1);
     if (!updatedOptions) return;
     onOptionsChange(updatedOptions);
   };
 
-  const handleMoveDown = (index: number) => {
-    const option = displayedOptions[index];
-    if (!option || !onOptionsChange) return;
+  const handleMoveDown = (option: SelectOption) => {
+    if (!onOptionsChange) return;
     const updatedOptions = moveOption(options, option.label, 1);
     if (!updatedOptions) return;
     onOptionsChange(updatedOptions);
@@ -470,6 +508,193 @@ export function NotionSelect({
       setIsSaving(false);
     }
   };
+
+  // 一覧の区切り。ステータスは枠ごと、それ以外は区切らない
+  const sections: { group: StatusGroup | null; options: SelectOption[] }[] = statusKind
+    ? getStatusGroups(statusKind).map((group) => ({
+        group,
+        options: displayedOptions.filter((opt) => opt.group === group),
+      }))
+    : [{ group: null, options: displayedOptions }];
+
+  // 追加・編集フォームの枠の選択欄
+  const groupPicker = statusKind && (
+    <View style={styles.groupPicker}>
+      {getStatusGroups(statusKind).map((group) => {
+        const selected = group === (formGroup ?? getStatusGroups(statusKind)[0]);
+        return (
+          <TouchableOpacity
+            key={group}
+            style={[styles.groupChip, selected && styles.groupChipSelected]}
+            onPress={() => setFormGroup(group)}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: selected }}
+          >
+            <Text style={[styles.groupChipText, selected && styles.groupChipTextSelected]}>
+              {STATUS_GROUP_LABELS[group]}
+            </Text>
+          </TouchableOpacity>
+        );
+      })}
+    </View>
+  );
+
+  // 選択肢の追加・編集フォーム
+  const optionForm =
+            editingOptionIndex !== null ? (
+              <View style={styles.editOptionContainer}>
+                <Text style={styles.sectionTitle}>選択肢を編集</Text>
+                {groupPicker}
+                <TextInput
+                  style={styles.addOptionInput}
+                  value={newOptionText}
+                  onChangeText={setNewOptionText}
+                  placeholder="選択肢名"
+                  placeholderTextColor="#9b9a97"
+                  onFocus={(e) => {
+                    // フォーカス時にイベント伝播を停止
+                    if (e && e.nativeEvent) {
+                      e.stopPropagation();
+                    }
+                  }}
+                  onTouchStart={(e) => {
+                    // タッチ開始時にイベント伝播を停止
+                    if (e && e.nativeEvent) {
+                      e.stopPropagation();
+                    }
+                  }}
+                />
+                <View
+                  onTouchStart={(e) => {
+                    // ColorPickerのタッチでモーダルが閉じないようにする
+                    if (e && e.nativeEvent) {
+                      e.stopPropagation();
+                    }
+                  }}
+                >
+                  <ColorPicker
+                    value={newOptionColor}
+                    onValueChange={setNewOptionColor}
+                    label="色"
+                    inline={true}
+                  />
+                </View>
+                {isPrefecture && (
+                  <Text style={styles.infoText}>
+                    都道府県の色をカスタマイズできます（地方ごとのデフォルト色が設定されています）
+                  </Text>
+                )}
+                {isCategory && (
+                  <Text style={styles.infoText}>
+                    カテゴリの色をカスタマイズできます（デフォルト色が設定されています）
+                  </Text>
+                )}
+                <View style={styles.editActions}>
+                  <TouchableOpacity
+                    style={[
+                      styles.updateButton,
+                      (!newOptionText.trim() || isRenaming) && styles.updateButtonDisabled,
+                    ]}
+                    onPress={(e) => {
+                      // 更新ボタンのクリックでモーダルが閉じないようにする
+                      if (e && e.nativeEvent) {
+                        e.stopPropagation();
+                      }
+                      handleUpdateOption();
+                    }}
+                    disabled={!newOptionText.trim() || isRenaming}
+                  >
+                    <Text style={styles.updateButtonText}>{isRenaming ? "更新中..." : "更新"}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={styles.cancelButton}
+                    onPress={(e) => {
+                      // キャンセルボタンのクリックでモーダルが閉じないようにする
+                      if (e && e.nativeEvent) {
+                        e.stopPropagation();
+                      }
+                      setEditingOptionIndex(null);
+                      setFormGroup(null);
+                      setNewOptionText("");
+                      // カテゴリの場合はデフォルト色を取得、それ以外は空文字列から取得
+                      // Transportationの場合はデフォルトで薄いグレー
+                      const defaultColor = isCategory
+                        ? getDefaultColorForLabel("", false, true)
+                        : isTransportation
+                        ? "#E5E7EB" // 薄いグレー（デフォルト）
+                        : getDefaultColorForLabel("", isPrefecture, false);
+                      setNewOptionColor(defaultColor);
+                    }}
+                  >
+                    <Text style={styles.cancelButtonText}>キャンセル</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : (
+              onOptionsChange && (
+                <View style={styles.addOptionContainer}>
+                  <Text style={styles.sectionTitle}>新しい選択肢を追加</Text>
+                  {groupPicker}
+                  <TextInput
+                    style={styles.addOptionInput}
+                    value={newOptionText}
+                    onChangeText={setNewOptionText}
+                    placeholder="選択肢名"
+                    placeholderTextColor="#9b9a97"
+                    onFocus={(e) => {
+                      // フォーカス時にイベント伝播を停止
+                      if (e && e.nativeEvent) {
+                        e.stopPropagation();
+                      }
+                    }}
+                    onTouchStart={(e) => {
+                      // タッチ開始時にイベント伝播を停止
+                      if (e && e.nativeEvent) {
+                        e.stopPropagation();
+                      }
+                    }}
+                  />
+                  <View
+                    onTouchStart={(e) => {
+                      // ColorPickerのタッチでモーダルが閉じないようにする
+                      if (e && e.nativeEvent) {
+                        e.stopPropagation();
+                      }
+                    }}
+                  >
+                    <ColorPicker
+                      value={newOptionColor}
+                      onValueChange={setNewOptionColor}
+                      label="色"
+                    />
+                  </View>
+                <TouchableOpacity
+                    style={[
+                      styles.addButton,
+                      !newOptionText.trim() && styles.addButtonDisabled,
+                    ]}
+                    onPress={(e) => {
+                      // 追加ボタンのクリックでモーダルが閉じないようにする
+                      if (e && e.nativeEvent) {
+                        e.stopPropagation();
+                      }
+                      handleAddNewOption();
+                    }}
+                    disabled={!newOptionText.trim()}
+                  >
+                    <Text style={styles.addButtonText}>追加</Text>
+                  </TouchableOpacity>
+                  {missingDefaults.length > 0 && (
+                    <TouchableOpacity
+                      style={styles.restoreButton}
+                      onPress={handleRestoreDefaults}
+                    >
+                      <Text style={styles.restoreButtonText}>デフォルト選択肢を復元</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )
+            );
 
   const selectedOption = displayedOptions.find((opt) => opt.label === value);
 
@@ -573,8 +798,23 @@ export function NotionSelect({
                 <Text style={styles.kanaSortingText}>並び替え中...</Text>
               </View>
             )}
-            <ScrollView style={styles.optionsList}>
-              {displayedOptions.map((option, index) => (
+            {/* ステータスは枠を見渡せるよう、一覧とフォームをまとめてスクロールさせる */}
+            <ScrollView
+              style={statusKind ? styles.statusList : styles.optionsList}
+              keyboardShouldPersistTaps={statusKind ? "handled" : undefined}
+            >
+              {!(statusKind && editingOptionIndex !== null) && sections.map((section) => (
+                <View
+                  key={section.group ?? "all"}
+                  style={section.group && styles.groupSection}
+                >
+                  {section.group && (
+                    <Text style={styles.groupTitle}>{STATUS_GROUP_LABELS[section.group]}</Text>
+                  )}
+                  {section.group && section.options.length === 0 && (
+                    <Text style={styles.groupEmpty}>選択肢がありません</Text>
+                  )}
+                  {section.options.map((option, index) => (
                 <View key={index} style={styles.optionRow}>
                   <TouchableOpacity
                     style={[
@@ -602,15 +842,15 @@ export function NotionSelect({
                         <View style={styles.sortButtons}>
                           <TouchableOpacity
                             style={[styles.sortButton, index === 0 && styles.sortButtonDisabled]}
-                            onPress={() => handleMoveUp(index)}
+                            onPress={() => handleMoveUp(option)}
                             disabled={index === 0}
                           >
                             <Text style={styles.sortButtonText}>↑</Text>
                           </TouchableOpacity>
                           <TouchableOpacity
-                            style={[styles.sortButton, index === displayedOptions.length - 1 && styles.sortButtonDisabled]}
-                            onPress={() => handleMoveDown(index)}
-                            disabled={index === displayedOptions.length - 1}
+                            style={[styles.sortButton, index === section.options.length - 1 && styles.sortButtonDisabled]}
+                            onPress={() => handleMoveDown(option)}
+                            disabled={index === section.options.length - 1}
                           >
                             <Text style={styles.sortButtonText}>↓</Text>
                           </TouchableOpacity>
@@ -642,160 +882,13 @@ export function NotionSelect({
                     </View>
                   )}
                 </View>
+                  ))}
+                </View>
               ))}
+              {statusKind && optionForm}
             </ScrollView>
 
-            {editingOptionIndex !== null ? (
-              <View style={styles.editOptionContainer}>
-                <Text style={styles.sectionTitle}>選択肢を編集</Text>
-                <TextInput
-                  style={styles.addOptionInput}
-                  value={newOptionText}
-                  onChangeText={setNewOptionText}
-                  placeholder="選択肢名"
-                  placeholderTextColor="#9b9a97"
-                  onFocus={(e) => {
-                    // フォーカス時にイベント伝播を停止
-                    if (e && e.nativeEvent) {
-                      e.stopPropagation();
-                    }
-                  }}
-                  onTouchStart={(e) => {
-                    // タッチ開始時にイベント伝播を停止
-                    if (e && e.nativeEvent) {
-                      e.stopPropagation();
-                    }
-                  }}
-                />
-                <View
-                  onTouchStart={(e) => {
-                    // ColorPickerのタッチでモーダルが閉じないようにする
-                    if (e && e.nativeEvent) {
-                      e.stopPropagation();
-                    }
-                  }}
-                >
-                  <ColorPicker
-                    value={newOptionColor}
-                    onValueChange={setNewOptionColor}
-                    label="色"
-                    inline={true}
-                  />
-                </View>
-                {isPrefecture && (
-                  <Text style={styles.infoText}>
-                    都道府県の色をカスタマイズできます（地方ごとのデフォルト色が設定されています）
-                  </Text>
-                )}
-                {isCategory && (
-                  <Text style={styles.infoText}>
-                    カテゴリの色をカスタマイズできます（デフォルト色が設定されています）
-                  </Text>
-                )}
-                <View style={styles.editActions}>
-                  <TouchableOpacity
-                    style={[
-                      styles.updateButton,
-                      (!newOptionText.trim() || isRenaming) && styles.updateButtonDisabled,
-                    ]}
-                    onPress={(e) => {
-                      // 更新ボタンのクリックでモーダルが閉じないようにする
-                      if (e && e.nativeEvent) {
-                        e.stopPropagation();
-                      }
-                      handleUpdateOption();
-                    }}
-                    disabled={!newOptionText.trim() || isRenaming}
-                  >
-                    <Text style={styles.updateButtonText}>{isRenaming ? "更新中..." : "更新"}</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    style={styles.cancelButton}
-                    onPress={(e) => {
-                      // キャンセルボタンのクリックでモーダルが閉じないようにする
-                      if (e && e.nativeEvent) {
-                        e.stopPropagation();
-                      }
-                      setEditingOptionIndex(null);
-                      setNewOptionText("");
-                      // カテゴリの場合はデフォルト色を取得、それ以外は空文字列から取得
-                      // Transportationの場合はデフォルトで薄いグレー
-                      const defaultColor = isCategory
-                        ? getDefaultColorForLabel("", false, true)
-                        : isTransportation
-                        ? "#E5E7EB" // 薄いグレー（デフォルト）
-                        : getDefaultColorForLabel("", isPrefecture, false);
-                      setNewOptionColor(defaultColor);
-                    }}
-                  >
-                    <Text style={styles.cancelButtonText}>キャンセル</Text>
-                  </TouchableOpacity>
-                </View>
-              </View>
-            ) : (
-              onOptionsChange && (
-                <View style={styles.addOptionContainer}>
-                  <Text style={styles.sectionTitle}>新しい選択肢を追加</Text>
-                  <TextInput
-                    style={styles.addOptionInput}
-                    value={newOptionText}
-                    onChangeText={setNewOptionText}
-                    placeholder="選択肢名"
-                    placeholderTextColor="#9b9a97"
-                    onFocus={(e) => {
-                      // フォーカス時にイベント伝播を停止
-                      if (e && e.nativeEvent) {
-                        e.stopPropagation();
-                      }
-                    }}
-                    onTouchStart={(e) => {
-                      // タッチ開始時にイベント伝播を停止
-                      if (e && e.nativeEvent) {
-                        e.stopPropagation();
-                      }
-                    }}
-                  />
-                  <View
-                    onTouchStart={(e) => {
-                      // ColorPickerのタッチでモーダルが閉じないようにする
-                      if (e && e.nativeEvent) {
-                        e.stopPropagation();
-                      }
-                    }}
-                  >
-                    <ColorPicker
-                      value={newOptionColor}
-                      onValueChange={setNewOptionColor}
-                      label="色"
-                    />
-                  </View>
-                <TouchableOpacity
-                    style={[
-                      styles.addButton,
-                      !newOptionText.trim() && styles.addButtonDisabled,
-                    ]}
-                    onPress={(e) => {
-                      // 追加ボタンのクリックでモーダルが閉じないようにする
-                      if (e && e.nativeEvent) {
-                        e.stopPropagation();
-                      }
-                      handleAddNewOption();
-                    }}
-                    disabled={!newOptionText.trim()}
-                  >
-                    <Text style={styles.addButtonText}>追加</Text>
-                  </TouchableOpacity>
-                  {missingDefaults.length > 0 && (
-                    <TouchableOpacity
-                      style={styles.restoreButton}
-                      onPress={handleRestoreDefaults}
-                    >
-                      <Text style={styles.restoreButtonText}>デフォルト選択肢を復元</Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-              )
-            )}
+            {!statusKind && optionForm}
 
             {value && (
               <TouchableOpacity
@@ -814,6 +907,7 @@ export function NotionSelect({
               onPress={() => {
                 setModalVisible(false);
                 setEditingOptionIndex(null);
+                setFormGroup(null);
                 setNewOptionText("");
                 // カテゴリの場合はデフォルト色を取得、それ以外は空文字列から取得
                 // Transportationの場合はデフォルトで薄いグレー
@@ -907,6 +1001,50 @@ const styles = StyleSheet.create({
   kanaSortingText: {
     fontSize: 12,
     color: "#787774",
+  },
+  statusList: {
+    flexShrink: 1,
+  },
+  groupSection: {
+    borderBottomWidth: 1,
+    borderBottomColor: "#e9e9e7",
+    marginBottom: 10,
+  },
+  groupTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: "#787774",
+    marginBottom: 4,
+  },
+  groupEmpty: {
+    fontSize: 12,
+    color: "#9b9a97",
+    paddingHorizontal: 12,
+    paddingBottom: 10,
+  },
+  groupPicker: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginBottom: 8,
+  },
+  groupChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 3,
+    borderWidth: 1,
+    borderColor: "#e9e9e7",
+  },
+  groupChipSelected: {
+    backgroundColor: "#37352f",
+    borderColor: "#37352f",
+  },
+  groupChipText: {
+    fontSize: 12,
+    color: "#37352f",
+  },
+  groupChipTextSelected: {
+    color: "#ffffff",
   },
   optionRow: {
     flexDirection: "row",
