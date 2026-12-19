@@ -33,20 +33,16 @@ const USAGE_TIMEOUT_MS = 8000;
 
 // 確認できなかった場合はnullを返す
 export async function fetchUsage(column: OptionUsageColumn, label: string): Promise<OptionUsage | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  // 時間切れのときは通信も中止する（遅れて届いた401でログアウトさせないため）
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), USAGE_TIMEOUT_MS);
   try {
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("timeout")), USAGE_TIMEOUT_MS);
-    });
-    const load = async (): Promise<OptionUsage> => {
-      const path = `/option-usage/${column.toLowerCase()}?label=${encodeURIComponent(label)}`;
-      const res = await authenticatedFetch(getApiUrl(path));
-      if (!res.ok) throw new Error(`status: ${res.status}`);
-      const usage = await res.json();
-      if (typeof usage?.count !== "number") throw new Error("unexpected response");
-      return usage;
-    };
-    return await Promise.race([load(), timeout]);
+    const path = `/option-usage/${column.toLowerCase()}?label=${encodeURIComponent(label)}`;
+    const res = await authenticatedFetch(getApiUrl(path), { signal: controller.signal });
+    if (!res.ok) throw new Error(`status: ${res.status}`);
+    const usage = await res.json();
+    if (typeof usage?.count !== "number") throw new Error("unexpected response");
+    return usage;
   } catch (error) {
     console.error("Failed to check option usage:", error);
     return null;

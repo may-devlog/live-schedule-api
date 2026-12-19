@@ -32,7 +32,7 @@ export function getStatusGroups(kind: StatusKind): StatusGroup[] {
 // 選択肢の枠を返す。判断できない場合は先頭の枠（ライブは保留、宿泊は予約済み）
 export function getStatusGroup(option: SelectOption, kind: StatusKind): StatusGroup {
   const groups = STATUS_GROUPS[kind];
-  const group = option.group ?? GROUP_BY_LABEL[option.label];
+  const group = option.group ?? GROUP_BY_LABEL[option.label.trim()];
   return group && groups.includes(group) ? group : groups[0];
 }
 
@@ -56,12 +56,11 @@ export function isCanceledSchedule(schedule: { status: string; is_canceled?: boo
 }
 
 // 保存するステータスを返す。未選択なら初期値を使い、それも無ければnull（選択してもらう必要がある）
+// 選択肢の読み込みが終わるまではoptionsが空のため、未選択のままでは保存できない
 export function getStatusToSave(
   status: string | null,
   options: SelectOption[],
-  optionsLoaded: boolean,
   kind: StatusKind
 ): string | null {
-  if (status) return status;
-  return optionsLoaded ? getInitialStatus(options, kind) : kind === "live" ? "Pending" : "Keep";
+  return status || getInitialStatus(options, kind);
 }

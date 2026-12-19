@@ -7,13 +7,13 @@ use axum::{
     http::StatusCode,
     response::Json,
 };
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{Pool, Sqlite};
+use sqlx::{Pool, Sqlite, SqliteConnection};
 
 use crate::{
     fetch_user_plan, free_plan_earliest_archive_year, has_paid_access, parse_year_prefix,
-    AuthenticatedUser, ErrorResponse,
+    schedule_datetime, AuthenticatedUser, ErrorResponse,
 };
 
 #[derive(Debug, Deserialize)]
@@ -27,49 +27,76 @@ pub struct OptionUsage {
     hidden: usize, // うち、無料プランの制限で本人に表示されていない件数
 }
 
-// (閲覧制限の判定に使う日付, 単一の値, カンマ区切りの値)
-type UsageRow = (Option<String>, Option<String>, Option<String>);
+// (閲覧制限の判定に使う日付, 開始時刻, 単一の値, カンマ区切りの値)
+type UsageRow = (Option<String>, Option<String>, Option<String>, Option<String>);
 
 // 列ごとの取得SQL。未対応の列はNone
 fn usage_sql(column: &str) -> Option<&'static str> {
     Some(match column {
-        "categories" => "SELECT date, category, NULL FROM schedules WHERE user_id = ?",
-        "areas" => "SELECT date, area, NULL FROM schedules WHERE user_id = ?",
-        "sellers" => "SELECT date, seller, NULL FROM schedules WHERE user_id = ?",
-        "statuses" => "SELECT date, status, NULL FROM schedules WHERE user_id = ?",
-        "groups" => "SELECT date, \"group\", NULL FROM schedules WHERE user_id = ?",
+        "categories" => "SELECT date, start, category, NULL FROM schedules WHERE user_id = ?",
+        "areas" => "SELECT date, start, area, NULL FROM schedules WHERE user_id = ?",
+        "sellers" => "SELECT date, start, seller, NULL FROM schedules WHERE user_id = ?",
+        "statuses" => "SELECT date, start, status, NULL FROM schedules WHERE user_id = ?",
+        "groups" => "SELECT date, start, \"group\", NULL FROM schedules WHERE user_id = ?",
         // 出演者とお目当ては同じ選択肢を共有する
-        "targets" => "SELECT date, target, lineup FROM schedules WHERE user_id = ?",
+        "targets" => "SELECT date, start, target, lineup FROM schedules WHERE user_id = ?",
         // 交通は無料プランでも閲覧制限が無いため、日付は返さない
         "transportations" => {
-            "SELECT NULL, t.transportation, NULL FROM traffics t
+            "SELECT NULL, NULL, t.transportation, NULL FROM traffics t
              INNER JOIN schedules s ON t.schedule_id = s.id WHERE s.user_id = ?"
         }
         "stay_website" => {
-            "SELECT st.check_in, st.website, NULL FROM stays st
+            "SELECT st.check_in, NULL, st.website, NULL FROM stays st
              INNER JOIN schedules s ON st.schedule_id = s.id WHERE s.user_id = ?"
         }
         "stay_status" => {
-            "SELECT st.check_in, st.status, NULL FROM stays st
+            "SELECT st.check_in, NULL, st.status, NULL FROM stays st
              INNER JOIN schedules s ON st.schedule_id = s.id WHERE s.user_id = ?"
         }
         _ => return None,
     })
 }
 
+fn uses(row: &UsageRow, label: &str) -> bool {
+    let (_, _, value, list) = row;
+    value.as_deref().is_some_and(|v| v.trim() == label)
+        || list.as_deref().is_some_and(|l| l.split(',').any(|v| v.trim() == label))
+}
+
+// 一覧APIの閲覧制限と同じ方法で求めた年。制限の対象外ならNone
+fn visible_year(column: &str, row: &UsageRow) -> Option<i32> {
+    let date = row.0.as_deref()?;
+    if column.starts_with("stay_") {
+        parse_year_prefix(date)
+    } else {
+        Some(schedule_datetime(Some(date), row.1.as_deref()).year())
+    }
+}
+
+// labelsのどれかが登録済みのデータで使われているか。未対応の列はfalse
+pub async fn any_in_use(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    column: &str,
+    labels: &[&str],
+) -> Result<bool, sqlx::Error> {
+    let Some(sql) = usage_sql(column) else {
+        return Ok(false);
+    };
+    let rows: Vec<UsageRow> = sqlx::query_as(sql).bind(user_id).fetch_all(conn).await?;
+    Ok(rows.iter().any(|row| labels.iter().any(|label| uses(row, label))))
+}
+
 // earliest_visible_yearがNoneの場合は閲覧制限なし（有料プラン・トライアル中）
-fn count_usage(rows: &[UsageRow], label: &str, earliest_visible_year: Option<i32>) -> OptionUsage {
+fn count_usage(column: &str, rows: &[UsageRow], label: &str, earliest_visible_year: Option<i32>) -> OptionUsage {
     let label = label.trim();
     let mut usage = OptionUsage { count: 0, hidden: 0 };
-    for (date, value, list) in rows {
-        let used = value.as_deref().is_some_and(|v| v.trim() == label)
-            || list.as_deref().is_some_and(|l| l.split(',').any(|v| v.trim() == label));
-        if !used {
+    for row in rows {
+        if !uses(row, label) {
             continue;
         }
         usage.count += 1;
-        let year = date.as_deref().and_then(parse_year_prefix);
-        if let (Some(year), Some(earliest)) = (year, earliest_visible_year) {
+        if let (Some(year), Some(earliest)) = (visible_year(column, row), earliest_visible_year) {
             if year < earliest {
                 usage.hidden += 1;
             }
@@ -118,7 +145,7 @@ pub async fn get_option_usage(
         Some(free_plan_earliest_archive_year(Utc::now()))
     };
 
-    Ok(Json(count_usage(&rows, &query.label, earliest_visible_year)))
+    Ok(Json(count_usage(&column, &rows, &query.label, earliest_visible_year)))
 }
 
 #[cfg(test)]
@@ -128,6 +155,7 @@ mod tests {
     fn row(date: Option<&str>, value: Option<&str>, list: Option<&str>) -> UsageRow {
         (
             date.map(str::to_string),
+            None,
             value.map(str::to_string),
             list.map(str::to_string),
         )
@@ -141,9 +169,19 @@ mod tests {
             row(None, Some("フェス"), None),
             row(Some("2026-05-01"), Some("舞台"), None),
         ];
-        assert_eq!(count_usage(&rows, "フェス", Some(2025)), OptionUsage { count: 3, hidden: 1 });
-        assert_eq!(count_usage(&rows, "フェス", None), OptionUsage { count: 3, hidden: 0 });
-        assert_eq!(count_usage(&rows, "対バン", Some(2025)), OptionUsage { count: 0, hidden: 0 });
+        assert_eq!(count_usage("categories", &rows, "フェス", Some(2025)), OptionUsage { count: 3, hidden: 1 });
+        assert_eq!(count_usage("categories", &rows, "フェス", None), OptionUsage { count: 3, hidden: 0 });
+        assert_eq!(count_usage("categories", &rows, "対バン", Some(2025)), OptionUsage { count: 0, hidden: 0 });
+    }
+
+    #[test]
+    fn treats_unreadable_schedule_dates_as_visible_like_the_list() {
+        let mut bad_start = row(Some("2020-05-01"), Some("A"), None);
+        bad_start.1 = Some("未定".to_string());
+        let rows = [row(Some("2000-invalid"), Some("A"), None), bad_start];
+        assert_eq!(count_usage("categories", &rows, "A", Some(2025)), OptionUsage { count: 2, hidden: 0 });
+        // 宿泊の一覧は先頭4文字だけで年を判断する
+        assert_eq!(count_usage("stay_status", &rows, "A", Some(2025)).hidden, 2);
     }
 
     #[test]
@@ -153,7 +191,7 @@ mod tests {
             row(None, None, Some("AB")),
             row(None, Some("B"), None),
         ];
-        assert_eq!(count_usage(&rows, "A", None).count, 1);
-        assert_eq!(count_usage(&rows, "B", None).count, 2);
+        assert_eq!(count_usage("categories", &rows, "A", None).count, 1);
+        assert_eq!(count_usage("categories", &rows, "B", None).count, 2);
     }
 }

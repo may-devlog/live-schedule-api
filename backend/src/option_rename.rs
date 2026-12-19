@@ -10,13 +10,18 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
 
-use crate::{AuthenticatedUser, ErrorResponse};
+use crate::{
+    option_store::{self, OptionList, StoreError},
+    AuthenticatedUser, ErrorResponse,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct RenameRequest {
     from: String,
     to: String,
     options: Vec<serde_json::Value>, // 変更後の選択肢一覧
+    #[serde(default)]
+    removed: Vec<String>, // fromのほかに、画面で意図して消した選択肢の名前
 }
 
 #[derive(Debug, Serialize)]
@@ -27,25 +32,25 @@ pub struct RenameResponse {
 struct Column {
     stay: bool, // 選択肢の保存先がstay_select_optionsか
     option_type: &'static str,
-    // ?1=新しい名前 ?2=更新日時 ?3=ユーザーID ?4=古い名前
-    update_sql: &'static str,
+    table: &'static str,
+    field: &'static str, // 値の列（SQLにそのまま埋め込む）
 }
 
 fn column(name: &str) -> Option<Column> {
-    let (stay, option_type, update_sql) = match name {
-        "categories" => (false, "categories", "UPDATE schedules SET category = ?1, updated_at = ?2 WHERE user_id = ?3 AND TRIM(category) = ?4"),
-        "areas" => (false, "areas", "UPDATE schedules SET area = ?1, updated_at = ?2 WHERE user_id = ?3 AND TRIM(area) = ?4"),
-        "sellers" => (false, "sellers", "UPDATE schedules SET seller = ?1, updated_at = ?2 WHERE user_id = ?3 AND TRIM(seller) = ?4"),
-        "statuses" => (false, "statuses", "UPDATE schedules SET status = ?1, updated_at = ?2 WHERE user_id = ?3 AND TRIM(status) = ?4"),
-        "groups" => (false, "groups", "UPDATE schedules SET \"group\" = ?1, updated_at = ?2 WHERE user_id = ?3 AND TRIM(\"group\") = ?4"),
+    let (stay, option_type, table, field) = match name {
+        "categories" => (false, "categories", "schedules", "category"),
+        "areas" => (false, "areas", "schedules", "area"),
+        "sellers" => (false, "sellers", "schedules", "seller"),
+        "statuses" => (false, "statuses", "schedules", "status"),
+        "groups" => (false, "groups", "schedules", "\"group\""),
         // 出演者（lineup）はカンマ区切りのため、別途書き換える
-        "targets" => (false, "targets", "UPDATE schedules SET target = ?1, updated_at = ?2 WHERE user_id = ?3 AND TRIM(target) = ?4"),
-        "transportations" => (false, "transportations", "UPDATE traffics SET transportation = ?1, updated_at = ?2 WHERE schedule_id IN (SELECT id FROM schedules WHERE user_id = ?3) AND TRIM(transportation) = ?4"),
-        "stay_website" => (true, "WEBSITE", "UPDATE stays SET website = ?1, updated_at = ?2 WHERE schedule_id IN (SELECT id FROM schedules WHERE user_id = ?3) AND TRIM(website) = ?4"),
-        "stay_status" => (true, "STATUS", "UPDATE stays SET status = ?1, updated_at = ?2 WHERE schedule_id IN (SELECT id FROM schedules WHERE user_id = ?3) AND TRIM(status) = ?4"),
+        "targets" => (false, "targets", "schedules", "target"),
+        "transportations" => (false, "transportations", "traffics", "transportation"),
+        "stay_website" => (true, "WEBSITE", "stays", "website"),
+        "stay_status" => (true, "STATUS", "stays", "status"),
         _ => return None,
     };
-    Some(Column { stay, option_type, update_sql })
+    Some(Column { stay, option_type, table, field })
 }
 
 // カンマ区切りの中の名前を置き換える。変更が無ければNone
@@ -83,69 +88,59 @@ async fn rename(
     pool: &Pool<Sqlite>,
     user_id: i64,
     name: &str,
-    column: &Column,
     from: &str,
     to: &str,
-    options_json: &str,
-) -> Result<u64, sqlx::Error> {
+    options: Vec<serde_json::Value>,
+    mut removed: Vec<String>,
+) -> Result<u64, StoreError> {
+    let Some(column) = column(name) else {
+        return Ok(0);
+    };
     let now = Utc::now().to_rfc3339();
-    let mut tx = pool.begin().await?;
+    let mut tx = option_store::begin(pool).await?;
 
-    let mut updated = sqlx::query(column.update_sql)
-        .bind(to)
-        .bind(&now)
-        .bind(user_id)
-        .bind(from)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-
+    let mut fields = vec![column.field];
     if name == "targets" {
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT id, lineup FROM schedules WHERE user_id = ? AND lineup IS NOT NULL",
-        )
+        fields.push("lineup");
+    }
+    let owner = if column.table == "schedules" {
+        "user_id = ?"
+    } else {
+        "schedule_id IN (SELECT id FROM schedules WHERE user_id = ?)"
+    };
+    let mut updated = 0;
+    for field in fields {
+        let table = column.table;
+        let rows: Vec<(i64, String)> = sqlx::query_as(&format!(
+            "SELECT id, {field} FROM {table} WHERE {owner} AND {field} IS NOT NULL"
+        ))
         .bind(user_id)
         .fetch_all(&mut *tx)
         .await?;
-        for (id, lineup) in rows {
-            if let Some(renamed) = rename_in_list(&lineup, from, to) {
-                updated += sqlx::query("UPDATE schedules SET lineup = ?, updated_at = ? WHERE id = ?")
-                    .bind(renamed)
-                    .bind(&now)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
+        let update_sql = format!("UPDATE {table} SET {field} = ?, updated_at = ? WHERE id = ?");
+        for (id, value) in rows {
+            // 使用件数の確認と同じく、前後の空白（全角を含む）を除いて比べる
+            let renamed = if field == "lineup" {
+                rename_in_list(&value, from, to)
+            } else {
+                (value.trim() == from).then(|| to.to_string())
+            };
+            if let Some(renamed) = renamed {
+                sqlx::query(&update_sql).bind(renamed).bind(&now).bind(id).execute(&mut *tx).await?;
+                updated += 1;
             }
         }
     }
 
-    // 並び順の設定（sort_order）は変更しない
-    let (update_sql, insert_sql) = if column.stay {
-        (
-            "UPDATE stay_select_options SET options_json = ?1, updated_at = ?2 WHERE user_id = ?3 AND option_type = ?4",
-            "INSERT INTO stay_select_options (options_json, updated_at, user_id, option_type, created_at) VALUES (?1, ?2, ?3, ?4, ?2)",
-        )
-    } else {
-        (
-            "UPDATE select_options SET options_json = ?1, updated_at = ?2 WHERE user_id = ?3 AND option_type = ?4",
-            "INSERT INTO select_options (options_json, updated_at, user_id, option_type, created_at) VALUES (?1, ?2, ?3, ?4, ?2)",
-        )
+    removed.push(from.to_string());
+    let list = OptionList {
+        stay: column.stay,
+        option_type: column.option_type.to_string(),
+        options,
+        sort_order: None,
+        removed: Some(removed),
     };
-    for sql in [update_sql, insert_sql] {
-        let affected = sqlx::query(sql)
-            .bind(options_json)
-            .bind(&now)
-            .bind(user_id)
-            .bind(column.option_type)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if affected > 0 {
-            break;
-        }
-    }
-
+    option_store::write(&mut tx, user_id, list).await?;
     tx.commit().await?;
     Ok(updated)
 }
@@ -165,25 +160,24 @@ pub async fn rename_option(
             }),
         )
     };
-    let column = column(&name)
-        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "Unknown option column"))?;
+    if column(&name).is_none() {
+        return Err(error(StatusCode::BAD_REQUEST, "Unknown option column"));
+    }
     let (from, to) = (payload.from.trim(), payload.to.trim());
     validate(&name, from, to, &payload.options)
         .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
-    let options_json = serde_json::Value::from(payload.options.clone()).to_string();
 
-    let updated = rename(&pool, user.user_id as i64, &name, &column, from, to, &options_json)
+    let (from, to) = (from.to_string(), to.to_string());
+    let updated = rename(&pool, user.user_id as i64, &name, &from, &to, payload.options, payload.removed)
         .await
-        .map_err(|e| {
-            eprintln!("[OptionRename] Database error: {}", e);
-            error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
-        })?;
+        .map_err(StoreError::into_response)?;
     Ok(Json(RenameResponse { updated }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
 
     const ALL: [&str; 9] = [
@@ -194,14 +188,14 @@ mod tests {
     async fn pool() -> Pool<Sqlite> {
         let pool = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
         for sql in [
-            "CREATE TABLE schedules (id INTEGER PRIMARY KEY, user_id INTEGER, category TEXT, area TEXT, seller TEXT, status TEXT, \"group\" TEXT, target TEXT, lineup TEXT, updated_at TEXT)",
+            "CREATE TABLE schedules (id INTEGER PRIMARY KEY, user_id INTEGER, date TEXT, start TEXT, category TEXT, area TEXT, seller TEXT, status TEXT, \"group\" TEXT, target TEXT, lineup TEXT, updated_at TEXT)",
             "CREATE TABLE traffics (id INTEGER PRIMARY KEY, schedule_id INTEGER, transportation TEXT, updated_at TEXT)",
-            "CREATE TABLE stays (id INTEGER PRIMARY KEY, schedule_id INTEGER, website TEXT, status TEXT, updated_at TEXT)",
+            "CREATE TABLE stays (id INTEGER PRIMARY KEY, schedule_id INTEGER, check_in TEXT, website TEXT, status TEXT, updated_at TEXT)",
             "CREATE TABLE select_options (id INTEGER PRIMARY KEY, user_id INTEGER, option_type TEXT, options_json TEXT, sort_order TEXT DEFAULT 'custom', created_at TEXT, updated_at TEXT)",
             "CREATE TABLE stay_select_options (id INTEGER PRIMARY KEY, user_id INTEGER, option_type TEXT, options_json TEXT, created_at TEXT, updated_at TEXT)",
-            "INSERT INTO schedules VALUES (1, 1, 'A', 'A', 'A', 'A', 'A', 'A', 'A, B', NULL), (2, 2, 'A', 'A', 'A', 'A', 'A', 'A', 'A, B', NULL)",
+            "INSERT INTO schedules VALUES (1, 1, NULL, NULL, '　A	', 'A', 'A', 'A', 'A', 'A', 'A, B', NULL), (2, 2, NULL, NULL, 'A', 'A', 'A', 'A', 'A', 'A', 'A, B', NULL)",
             "INSERT INTO traffics VALUES (1, 1, 'A', NULL), (2, 2, 'A', NULL)",
-            "INSERT INTO stays VALUES (1, 1, 'A', 'A', NULL), (2, 2, 'A', 'A', NULL)",
+            "INSERT INTO stays VALUES (1, 1, NULL, 'A', 'A', NULL), (2, 2, NULL, 'A', 'A', NULL)",
             "INSERT INTO select_options (user_id, option_type, options_json, sort_order) VALUES (1, 'categories', '[]', 'kana')",
         ] {
             sqlx::query(sql).execute(&pool).await.unwrap();
@@ -214,7 +208,7 @@ mod tests {
         let pool = pool().await;
         for name in ALL {
             let expected = if name == "targets" { 2 } else { 1 };
-            let updated = rename(&pool, 1, name, &column(name).unwrap(), "A", "Z", "[\"new\"]").await.unwrap();
+            let updated = rename(&pool, 1, name, "A", "Z", vec![json!({"label": "Z"})], vec![]).await.unwrap();
             assert_eq!(updated, expected, "{name}");
         }
         let select = "SELECT category || area || seller || s.status || \"group\" || target || lineup || transportation || website || st.status
@@ -227,7 +221,7 @@ mod tests {
         let (json, sort): (String, String) = sqlx::query_as(
             "SELECT options_json, sort_order FROM select_options WHERE option_type = 'categories'",
         ).fetch_one(&pool).await.unwrap();
-        assert_eq!((json.as_str(), sort.as_str()), ("[\"new\"]", "kana"));
+        assert_eq!((json.as_str(), sort.as_str()), (r#"[{"label":"Z"}]"#, "kana"));
         let (live, stay): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM select_options), (SELECT COUNT(*) FROM stay_select_options)",
         ).fetch_one(&pool).await.unwrap();
@@ -237,11 +231,26 @@ mod tests {
     #[tokio::test]
     async fn rolls_back_data_when_options_cannot_be_saved() {
         let pool = pool().await;
-        sqlx::query("DROP TABLE select_options").execute(&pool).await.unwrap();
-        assert!(rename(&pool, 1, "categories", &column("categories").unwrap(), "A", "Z", "[]").await.is_err());
+        sqlx::query("DROP TABLE stay_select_options").execute(&pool).await.unwrap();
+        assert!(rename(&pool, 1, "stay_website", "A", "Z", vec![], vec![]).await.is_err());
+        let (website,): (String,) = sqlx::query_as("SELECT website FROM stays WHERE id = 1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(website, "A");
+    }
+
+    #[tokio::test]
+    async fn rejects_renames_from_a_stale_list() {
+        let pool = pool().await;
+        // 別の端末で B → Y に変更済みの一覧に、古い [A, B] を元にした変更を送る
+        sqlx::query(r#"UPDATE select_options SET options_json = '[{"label":"A"},{"label":"Y"}]'"#).execute(&pool).await.unwrap();
+        let stale = vec![json!({"label": "X"}), json!({"label": "B"})];
+        let result = rename(&pool, 1, "categories", "A", "X", stale, vec![]).await;
+        assert!(matches!(result, Err(StoreError::Changed)));
         let (category,): (String,) = sqlx::query_as("SELECT category FROM schedules WHERE id = 1")
             .fetch_one(&pool).await.unwrap();
-        assert_eq!(category, "A");
+        assert_eq!(category, "　A\t");
+        let fresh = vec![json!({"label": "X"}), json!({"label": "Y"})];
+        assert_eq!(rename(&pool, 1, "categories", "A", "X", fresh, vec![]).await.unwrap(), 1);
     }
 
     #[test]

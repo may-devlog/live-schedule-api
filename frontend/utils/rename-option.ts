@@ -1,8 +1,10 @@
 // 選択肢の名前の変更。登録済みのデータの値もサーバー側でまとめて書き換える
 import { Alert, Platform } from "react-native";
 import type { SelectOption } from "../types/select-option";
+import { findRemovedLabels } from "../types/select-option";
 import { authenticatedFetch, getApiUrl } from "./api";
 import type { OptionUsageColumn } from "./confirm-delete-option";
+import { notifySaveError, throwIfConflict } from "./option-save-error";
 
 function notify(title: string, message: string) {
   if (Platform.OS === "web") window.alert(message);
@@ -33,9 +35,10 @@ export async function renameOption(params: {
   from: string;
   to: string;
   options: SelectOption[];
+  previous: SelectOption[]; // 画面が変更前に持っていた保存済みの一覧
   isMerge: boolean; // 変更後の名前の選択肢が既にあり、1つにまとめる場合
 }): Promise<boolean> {
-  const { column, from, to, options, isMerge } = params;
+  const { column, from, to, options, previous, isMerge } = params;
   if (column === "TARGETS" && to.includes(",")) {
     notify("名前を変更できません", "名前に「,」は使えません。");
     return false;
@@ -46,14 +49,15 @@ export async function renameOption(params: {
     const res = await authenticatedFetch(getApiUrl(`/option-rename/${column.toLowerCase()}`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ from, to, options }),
+      body: JSON.stringify({ from, to, options, removed: findRemovedLabels(previous, options) }),
     });
+    await throwIfConflict(res);
     if (!res.ok) throw new Error(`status: ${res.status}`);
     return true;
   } catch (error) {
     console.error("Failed to rename option:", error);
-    notify(
-      "エラー",
+    notifySaveError(
+      error,
       "名前を変更できませんでした。通信環境を確認して、もう一度お試しください。"
     );
     return false;

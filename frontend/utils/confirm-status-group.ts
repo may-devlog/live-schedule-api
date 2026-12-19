@@ -8,9 +8,11 @@ export async function confirmCanceledChange(params: {
   kind: StatusKind;
   label: string;
   toCanceled: boolean;
+  isOpen: () => boolean; // 操作を始めた一覧が開いたままか
 }): Promise<boolean> {
-  const { kind, label, toCanceled } = params;
+  const { kind, label, toCanceled, isOpen } = params;
   const usage = await fetchUsage(kind === "live" ? "STATUSES" : "STAY_STATUS", label);
+  if (!isOpen()) return false;
   if (!usage) {
     const message = "使用状況を確認できなかったため、変更できません。通信環境を確認して、もう一度お試しください。";
     if (Platform.OS === "web") window.alert(message);

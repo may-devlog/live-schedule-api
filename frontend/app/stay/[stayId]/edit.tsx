@@ -22,6 +22,7 @@ import {
   loadStaySelectOptions,
   saveStaySelectOptions,
 } from "../../../utils/select-options-storage";
+import { notifySaveError } from "../../../utils/option-save-error";
 import { getStatusToSave } from "../../../utils/status-group";
 import { AppHeader, PublicFooter } from "../../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../../contexts/ThemeContext";
@@ -93,22 +94,23 @@ export default function EditStayScreen() {
     loadOptions();
   }, []);
 
-  const handleStatusesChange = async (newStatuses: SelectOption[]) => {
+  const handleStatusesChange = async (newStatuses: SelectOption[], saved = false) => {
     try {
-      await saveStaySelectOptions("STATUS", newStatuses);
+      if (!saved) await saveStaySelectOptions("STATUS", newStatuses, statuses);
       setStatuses(newStatuses);
     } catch (error) {
       console.error("Error saving stay statuses:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
     }
   };
 
-  const handleWebsiteOptionsChange = async (newOptions: SelectOption[]) => {
-    setWebsiteOptions(newOptions);
+  const handleWebsiteOptionsChange = async (newOptions: SelectOption[], saved = false) => {
     try {
-      await saveStaySelectOptions("WEBSITE", newOptions);
-    } catch (e) {
-      console.error("[EditStay] Failed to save website options:", e);
+      if (!saved) await saveStaySelectOptions("WEBSITE", newOptions, websiteOptions);
+      setWebsiteOptions(newOptions);
+    } catch (error) {
+      console.error("Failed to save website options:", error);
+      notifySaveError(error);
     }
   };
 
@@ -303,7 +305,7 @@ export default function EditStayScreen() {
       return;
     }
 
-    const statusToSave = getStatusToSave(status, statuses, optionsLoaded, "stay");
+    const statusToSave = getStatusToSave(status, statuses, "stay");
     if (!statusToSave) {
       const message = "ステータスを選択してください。";
       if (Platform.OS === "web") window.alert(message);

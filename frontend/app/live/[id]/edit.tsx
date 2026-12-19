@@ -25,6 +25,7 @@ import {
   loadSelectOptions,
   saveSelectOptions,
 } from "../../../utils/select-options-storage";
+import { notifySaveError } from "../../../utils/option-save-error";
 import { getStatusToSave } from "../../../utils/status-group";
 import { AppHeader, PublicFooter } from "../../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../../contexts/ThemeContext";
@@ -95,66 +96,66 @@ export default function EditScheduleScreen() {
   }, []);
 
   // 選択肢の変更を保存
-  const handleCategoriesChange = async (newCategories: SelectOption[]) => {
+  const handleCategoriesChange = async (newCategories: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("CATEGORIES", newCategories);
+      if (!saved) await saveSelectOptions("CATEGORIES", newCategories, categories);
       setCategories(newCategories);
     } catch (error) {
       console.error("Failed to save categories:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
     }
   };
 
-  const handleAreasChange = async (newAreas: SelectOption[]) => {
+  const handleAreasChange = async (newAreas: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("AREAS", newAreas);
+      if (!saved) await saveSelectOptions("AREAS", newAreas, areas);
       setAreas(newAreas);
     } catch (error) {
       console.error("Failed to save areas:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
     }
   };
 
-  const handleLineupOptionsChange = async (newLineupOptions: SelectOption[]) => {
+  const handleLineupOptionsChange = async (newLineupOptions: SelectOption[], saved = false) => {
     // Lineupの選択肢をTARGETSとして保存
     try {
-      await saveSelectOptions("TARGETS", newLineupOptions);
+      if (!saved) await saveSelectOptions("TARGETS", newLineupOptions, lineupOptions);
       setLineupOptions(newLineupOptions);
       setTargets(newLineupOptions); // Targetも同じ選択肢を使用
     } catch (error) {
       console.error("Failed to save lineup options:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
       // エラーが発生した場合は、状態を元に戻さない（ユーザーが再度試せるように）
     }
   };
 
-  const handleSellersChange = async (newSellers: SelectOption[]) => {
+  const handleSellersChange = async (newSellers: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("SELLERS", newSellers);
+      if (!saved) await saveSelectOptions("SELLERS", newSellers, sellers);
       setSellers(newSellers);
     } catch (error) {
       console.error("Failed to save sellers:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
     }
   };
 
-  const handleStatusesChange = async (newStatuses: SelectOption[]) => {
+  const handleStatusesChange = async (newStatuses: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("STATUSES", newStatuses);
+      if (!saved) await saveSelectOptions("STATUSES", newStatuses, statuses);
       setStatuses(newStatuses);
     } catch (error) {
       console.error("Failed to save statuses:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
     }
   };
 
-  const handleGroupsChange = async (newGroups: SelectOption[]) => {
+  const handleGroupsChange = async (newGroups: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("GROUPS", newGroups);
+      if (!saved) await saveSelectOptions("GROUPS", newGroups, groups);
       setGroups(newGroups);
     } catch (error) {
       console.error("Failed to save groups:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
     }
   };
 
@@ -278,7 +279,7 @@ export default function EditScheduleScreen() {
       return;
     }
 
-    const statusToSave = getStatusToSave(status, statuses, optionsLoaded, "live");
+    const statusToSave = getStatusToSave(status, statuses, "live");
     if (!statusToSave) {
       const message = "ステータスを選択してください。";
       if (Platform.OS === "web") window.alert(message);

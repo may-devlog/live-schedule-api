@@ -21,6 +21,7 @@ import {
   loadSelectOptions,
   saveSelectOptions,
 } from "../../utils/select-options-storage";
+import { notifySaveError } from "../../utils/option-save-error";
 import { useEffect } from "react";
 import { NotionRelation } from "../../components/notion-relation";
 import type { Schedule } from "../HomeScreen";
@@ -131,11 +132,14 @@ export default function NewTrafficScreen() {
     }
   }, [scheduleId, copyFrom, allSchedules]);
 
-  const handleTransportationsChange = async (
-    newTransportations: SelectOption[]
-  ) => {
-    setTransportations(newTransportations);
-    await saveSelectOptions("TRANSPORTATIONS", newTransportations);
+  const handleTransportationsChange = async (newTransportations: SelectOption[], saved = false) => {
+    try {
+      if (!saved) await saveSelectOptions("TRANSPORTATIONS", newTransportations, transportations);
+      setTransportations(newTransportations);
+    } catch (error) {
+      console.error("Failed to save transportations:", error);
+      notifySaveError(error);
+    }
   };
 
   const [date, setDate] = useState<string | null>(null);
