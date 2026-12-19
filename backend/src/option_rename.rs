@@ -20,8 +20,7 @@ pub struct RenameRequest {
     from: String,
     to: String,
     options: Vec<serde_json::Value>, // 変更後の選択肢一覧
-    #[serde(default)]
-    removed: Vec<String>, // fromのほかに、画面で意図して消した選択肢の名前
+    previous: Vec<serde_json::Value>, // 画面が変更前に持っていた選択肢一覧
 }
 
 #[derive(Debug, Serialize)]
@@ -91,7 +90,7 @@ async fn rename(
     from: &str,
     to: &str,
     options: Vec<serde_json::Value>,
-    mut removed: Vec<String>,
+    previous: Vec<serde_json::Value>,
 ) -> Result<u64, StoreError> {
     let Some(column) = column(name) else {
         return Ok(0);
@@ -132,13 +131,12 @@ async fn rename(
         }
     }
 
-    removed.push(from.to_string());
     let list = OptionList {
         stay: column.stay,
         option_type: column.option_type.to_string(),
         options,
         sort_order: None,
-        removed: Some(removed),
+        previous: Some(previous),
     };
     option_store::write(&mut tx, user_id, list).await?;
     tx.commit().await?;
@@ -168,7 +166,7 @@ pub async fn rename_option(
         .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
 
     let (from, to) = (from.to_string(), to.to_string());
-    let updated = rename(&pool, user.user_id as i64, &name, &from, &to, payload.options, payload.removed)
+    let updated = rename(&pool, user.user_id as i64, &name, &from, &to, payload.options, payload.previous)
         .await
         .map_err(StoreError::into_response)?;
     Ok(Json(RenameResponse { updated }))
@@ -244,13 +242,20 @@ mod tests {
         // 別の端末で B → Y に変更済みの一覧に、古い [A, B] を元にした変更を送る
         sqlx::query(r#"UPDATE select_options SET options_json = '[{"label":"A"},{"label":"Y"}]'"#).execute(&pool).await.unwrap();
         let stale = vec![json!({"label": "X"}), json!({"label": "B"})];
-        let result = rename(&pool, 1, "categories", "A", "X", stale, vec![]).await;
+        let result = rename(&pool, 1, "categories", "A", "X", stale, vec![json!({"label": "A"}), json!({"label": "B"})]).await;
         assert!(matches!(result, Err(StoreError::Changed)));
         let (category,): (String,) = sqlx::query_as("SELECT category FROM schedules WHERE id = 1")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(category, "　A\t");
+        // 別の端末で B を A に統合済みの一覧に、古い [A, B] を元にした変更を送っても B は復活しない
+        sqlx::query(r#"UPDATE select_options SET options_json = '[{"label":"A"}]'"#).execute(&pool).await.unwrap();
+        let stale = vec![json!({"label": "X"}), json!({"label": "B"})];
+        let result = rename(&pool, 1, "categories", "A", "X", stale, vec![json!({"label": "A"}), json!({"label": "B"})]).await;
+        assert!(matches!(result, Err(StoreError::Changed)));
+        sqlx::query(r#"UPDATE select_options SET options_json = '[{"label":"A"},{"label":"Y"}]'"#).execute(&pool).await.unwrap();
+
         let fresh = vec![json!({"label": "X"}), json!({"label": "Y"})];
-        assert_eq!(rename(&pool, 1, "categories", "A", "X", fresh, vec![]).await.unwrap(), 1);
+        assert_eq!(rename(&pool, 1, "categories", "A", "X", fresh, vec![json!({"label": "A"}), json!({"label": "Y"})]).await.unwrap(), 1);
     }
 
     #[test]

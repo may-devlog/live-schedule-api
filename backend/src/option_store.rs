@@ -11,7 +11,7 @@ use crate::{option_usage, status_group, ErrorResponse};
 
 #[derive(Debug)]
 pub enum StoreError {
-    Changed, // 画面が知らない選択肢が保存済みの一覧にある（別の端末での変更など）
+    Changed, // 画面が変更前に持っていた一覧が、保存済みの一覧と違う（別の端末での変更など）
     InUse,   // 消そうとした選択肢が登録済みのデータで使われている
     Database(sqlx::Error),
 }
@@ -41,8 +41,8 @@ pub struct OptionList {
     pub option_type: String,       // categories, STATUS など
     pub options: Vec<Value>,       // 保存する一覧
     pub sort_order: Option<String>, // Noneなら保存済みの設定のまま（宿泊には保存先が無い）
-    // 画面で意図して消した選択肢。Noneは、これを送らない古いアプリからの保存で、確認せずに上書きする
-    pub removed: Option<Vec<String>>,
+    // 画面が変更前に持っていた一覧。Noneは、これを送らない古いアプリからの保存で、確認せずに上書きする
+    pub previous: Option<Vec<Value>>,
 }
 
 // 確認してから書き込むまでの間に他の保存が入らないよう、最初に書き込みのロックを取る
@@ -54,6 +54,25 @@ pub async fn begin(pool: &Pool<Sqlite>) -> Result<Transaction<'static, Sqlite>, 
 
 fn labels(options: &[Value]) -> Vec<&str> {
     options.iter().filter_map(|o| o["label"].as_str()).map(str::trim).collect()
+}
+
+// 画面が持っていた一覧が、保存済みの一覧と同じ内容か。並び順の違いは問わない
+// 色と枠は画面が読み込み時に補うことがあるため、両方にある場合だけ比べる
+fn is_same_list(saved: &[Value], previous: &[Value]) -> bool {
+    let find = |list: &[Value], label: &str| {
+        list.iter().find(|o| o["label"].as_str().map(str::trim) == Some(label)).cloned()
+    };
+    let text = |option: &Value, key: &str| option[key].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+    labels(previous).iter().all(|label| find(saved, label).is_some())
+        && labels(saved).iter().all(|label| {
+            let (Some(a), Some(b)) = (find(saved, label), find(previous, label)) else {
+                return false;
+            };
+            ["color", "group"].iter().all(|key| match (text(&a, key), text(&b, key)) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            })
+        })
 }
 
 pub async fn write(conn: &mut SqliteConnection, user_id: i64, mut list: OptionList) -> Result<(), StoreError> {
@@ -80,12 +99,13 @@ pub async fn write(conn: &mut SqliteConnection, user_id: i64, mut list: OptionLi
         .and_then(|(json,)| serde_json::from_str(&json).ok())
         .unwrap_or_default();
 
-    if let Some(removed) = &list.removed {
-        let kept = labels(&list.options);
-        let dropped: Vec<&str> = labels(&saved).into_iter().filter(|l| !kept.contains(l)).collect();
-        if dropped.iter().any(|l| !removed.iter().any(|r| r.trim() == *l)) {
+    if let Some(previous) = &list.previous {
+        if exists && !is_same_list(&saved, previous) {
             return Err(StoreError::Changed);
         }
+        // 一覧が未保存（画面がデフォルトを表示していた場合）でも、消す選択肢の使用状況は確認する
+        let kept = labels(&list.options);
+        let dropped: Vec<&str> = labels(previous).into_iter().filter(|l| !kept.contains(l)).collect();
         let column = if list.stay {
             format!("stay_{}", list.option_type.to_lowercase())
         } else {
@@ -124,13 +144,26 @@ mod tests {
     use serde_json::json;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    fn list(stay: bool, option_type: &str, names: &[&str], removed: Option<&[&str]>) -> OptionList {
+    fn list(stay: bool, option_type: &str, names: &[&str], previous: Option<&[&str]>) -> OptionList {
+        let options = |names: &[&str]| names.iter().map(|n| json!({ "label": n })).collect::<Vec<_>>();
         OptionList {
             stay,
             option_type: option_type.to_string(),
-            options: names.iter().map(|n| json!({ "label": n })).collect(),
+            options: options(names),
             sort_order: None,
-            removed: removed.map(|r| r.iter().map(|s| s.to_string()).collect()),
+            previous: previous.map(options),
+        }
+    }
+
+    #[test]
+    fn compares_colors_and_groups_only_when_both_have_them() {
+        let saved = [json!({"label":"A","color":"#111","group":"canceled"}), json!({"label":"Keep"})];
+        let same = [json!({"label":"Keep","color":"#222","group":"booked"}), json!({"label":" A ","color":"#111","group":"canceled"})];
+        assert!(is_same_list(&saved, &same));
+        for (key, value) in [("color", "#999"), ("group", "done")] {
+            let mut stale = same.clone();
+            stale[1][key] = json!(value);
+            assert!(!is_same_list(&saved, &stale));
         }
     }
 
@@ -152,25 +185,32 @@ mod tests {
         let saved = |sql: &'static str| { let pool = pool.clone(); async move { sqlx::query_scalar::<_, String>(sql).fetch_one(&pool).await.unwrap() } };
         let categories = "SELECT options_json || sort_order FROM select_options WHERE option_type = 'categories'";
 
-        // 消したと伝えていないBが無い一覧、使用中のAの削除は拒否し、何も変えない
-        let stale = save(&pool, 1, list(false, "categories", &["A", "C"], Some(&[]))).await;
+        // 古い一覧（別の端末で追加されたBを知らない、統合で消えたOが残っている）を元にした保存と、
+        // 使用中のAの削除は拒否し、何も変えない
+        let stale = save(&pool, 1, list(false, "categories", &["A", "C"], Some(&["A"]))).await;
         assert!(matches!(stale, Err(StoreError::Changed)));
-        let used = save(&pool, 1, list(false, "categories", &["B"], Some(&["A"]))).await;
+        let stale = save(&pool, 1, list(false, "categories", &["A", "B", "O"], Some(&["A", "B", "O"]))).await;
+        assert!(matches!(stale, Err(StoreError::Changed)));
+        let used = save(&pool, 1, list(false, "categories", &["B"], Some(&["A", "B"]))).await;
         assert!(matches!(used, Err(StoreError::InUse)));
         let used = save(&pool, 1, list(true, "STATUS", &[], Some(&["中止"]))).await;
         assert!(matches!(used, Err(StoreError::InUse)));
         assert_eq!(saved(categories).await, r#"[{"label":"A"},{"label":"B"}]kana"#);
 
         // 未使用のBは消せる。並び順の設定は維持する
-        save(&pool, 1, list(false, "categories", &["A", "C"], Some(&["B"]))).await.unwrap();
+        save(&pool, 1, list(false, "categories", &["A", "C"], Some(&["B", "A"]))).await.unwrap();
         assert_eq!(saved(categories).await, r#"[{"label":"A"},{"label":"C"}]kana"#);
-        // removedを送らない古いアプリは従来どおり上書きでき、枠は補われる
+        // previousを送らない古いアプリは従来どおり上書きでき、枠は補われる
         save(&pool, 1, list(false, "categories", &["D"], None)).await.unwrap();
         save(&pool, 1, list(true, "STATUS", &["中止", "Keep"], None)).await.unwrap();
         assert_eq!(
             saved("SELECT options_json FROM stay_select_options").await,
             r#"[{"group":"canceled","label":"中止"},{"label":"Keep"}]"#
         );
+        // 一覧が未保存でも、使用中の選択肢は消せない
+        sqlx::query("INSERT INTO schedules VALUES (2, 2, NULL, NULL, 'A')").execute(&pool).await.unwrap();
+        let used = save(&pool, 2, list(false, "categories", &["X"], Some(&["A", "X"]))).await;
+        assert!(matches!(used, Err(StoreError::InUse)));
         // 未保存なら新規作成する
         save(&pool, 2, list(false, "categories", &["X"], Some(&[]))).await.unwrap();
         assert_eq!(saved("SELECT sort_order FROM select_options WHERE user_id = 2").await, "custom");

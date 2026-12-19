@@ -7399,7 +7399,7 @@ async fn update_stay(
 struct SelectOptionsRequest {
     options: Vec<serde_json::Value>,
     sort_order: Option<String>, // 'kana' または 'custom'
-    removed: Option<Vec<String>>, // 画面で意図して消した選択肢の名前（古いアプリは送らない）
+    previous: Option<Vec<serde_json::Value>>, // 画面が変更前に持っていた一覧（古いアプリは送らない）
 }
 
 // GET /select-options/:type - 選択肢を取得
@@ -7550,7 +7550,7 @@ async fn save_select_options(
             option_type,
             options: payload.options,
             sort_order: Some(payload.sort_order.unwrap_or_else(|| "custom".to_string())),
-            removed: payload.removed,
+            previous: payload.previous,
         },
     )
     .await
@@ -7845,7 +7845,7 @@ async fn save_stay_select_options(
             option_type: option_type.to_string(),
             options: payload.options,
             sort_order: None,
-            removed: payload.removed,
+            previous: payload.previous,
         },
     )
     .await

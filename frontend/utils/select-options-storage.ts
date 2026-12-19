@@ -1,7 +1,6 @@
 // 選択肢の永続化ユーティリティ
 // AsyncStorageを動的インポートで循環依存を回避
 import type { SelectOption } from "../types/select-option";
-import { findRemovedLabels } from "../types/select-option";
 import { throwIfConflict } from "./option-save-error";
 import { normalizeStatusOptions } from "./status-group";
 // 動的インポートで循環依存を回避（authenticatedFetch, getApiUrl）
@@ -551,8 +550,8 @@ async function loadStoredStaySelectOptions(
 }
 
 // 選択肢を保存する（データベースに保存し、成功した場合のみローカルストレージにも保存）
-// previousには画面が変更前に持っていた一覧を渡す。そこから消えた選択肢だけを削除とみなし、
-// 画面が知らない選択肢がサーバーにある場合は、上書きせずにOptionConflictErrorになる
+// previousには画面が変更前に持っていた一覧を渡す。サーバーに保存済みの一覧と
+// 違う場合（別の端末で変更された場合など）は、上書きせずにOptionConflictErrorになる
 export async function saveSelectOptions(
   key: keyof typeof STORAGE_KEYS,
   options: SelectOption[],
@@ -574,7 +573,7 @@ export async function saveSelectOptions(
       finalSortOrder = 'custom';
     }
   }
-  const payload = { options, sort_order: finalSortOrder, removed: findRemovedLabels(previous, options) };
+  const payload = { options, sort_order: finalSortOrder, previous };
   console.log(`[SelectOptions] Saving ${key} to database:`, url);
   console.log(`[SelectOptions] Payload:`, JSON.stringify(payload, null, 2));
   
@@ -628,6 +627,7 @@ export async function saveSelectOptionsSortOrder(
   
   // 現在の選択肢を取得（データベースから、またはローカルストレージから）
   let currentOptions: SelectOption[] = [];
+  let existsOnServer = false; // 保存済みなら、空の一覧でもそのまま使う
   try {
     // まずデータベースから取得を試みる
     const res = await authenticatedFetch(getApiUrl(`/select-options/${key.toLowerCase()}`));
@@ -635,13 +635,14 @@ export async function saveSelectOptionsSortOrder(
       const data = await res.json();
       // 新しい形式（{ options, sort_order }）と古い形式（配列）の両方に対応
       currentOptions = Array.isArray(data) ? data : (data.options || []);
+      existsOnServer = !Array.isArray(data) && data.exists === true;
     }
   } catch (error) {
     console.log(`[SelectOptions] Failed to load from database, trying local storage:`, error);
   }
   
   // データベースにない場合は、ローカルストレージから読み込む
-  if (currentOptions.length === 0) {
+  if (!existsOnServer && currentOptions.length === 0) {
     try {
       const stored = await AsyncStorage.getItem(STORAGE_KEYS[key]);
       if (stored) {
@@ -653,14 +654,14 @@ export async function saveSelectOptionsSortOrder(
   }
   
   // 選択肢が空の場合は、デフォルト選択肢を使用
-  if (currentOptions.length === 0) {
+  if (!existsOnServer && currentOptions.length === 0) {
     const defaultOptions = getDefaultOptions(key);
     currentOptions = defaultOptions;
   }
   
   // データベースに保存（選択肢とsort_orderの両方を更新）
   const url = getApiUrl(`/select-options/${key.toLowerCase()}`);
-  const payload = { options: currentOptions, sort_order: sortOrder, removed: [] };
+  const payload = { options: currentOptions, sort_order: sortOrder, previous: currentOptions };
   console.log(`[SelectOptions] Saving sort order for ${key} to database:`, url);
   console.log(`[SelectOptions] Payload:`, JSON.stringify(payload, null, 2));
   
@@ -699,7 +700,7 @@ export async function saveStaySelectOptions(
   const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
   // まずデータベースに保存
   const url = getApiUrl(`/stay-select-options/${key}`);
-  const payload = { options, removed: findRemovedLabels(previous, options) };
+  const payload = { options, previous };
   console.log(`[StaySelectOptions] Saving ${key} to database:`, url);
   console.log(`[StaySelectOptions] Payload:`, JSON.stringify(payload, null, 2));
   

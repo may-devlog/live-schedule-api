@@ -227,12 +227,6 @@ export function findMissingDefaults(
   return defaultOptions.filter((opt) => !labels.has(opt.label));
 }
 
-// 変更前の一覧にあって変更後の一覧に無い選択肢の名前
-export function findRemovedLabels(before: SelectOption[], after: SelectOption[]): string[] {
-  const labels = new Set(after.map((opt) => opt.label));
-  return before.map((opt) => opt.label).filter((label) => !labels.has(label));
-}
-
 // 選択肢の名前と色を変更する。変更後の名前の選択肢が既にある場合は、そちらに色を反映して1つにまとめる
 // groupを渡すとステータスの枠も変更する（移動先の枠では末尾になる。まとめる場合は、まとめる先の枠のまま）
 export function editOption(

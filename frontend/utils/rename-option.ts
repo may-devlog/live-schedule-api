@@ -1,7 +1,6 @@
 // 選択肢の名前の変更。登録済みのデータの値もサーバー側でまとめて書き換える
 import { Alert, Platform } from "react-native";
 import type { SelectOption } from "../types/select-option";
-import { findRemovedLabels } from "../types/select-option";
 import { authenticatedFetch, getApiUrl } from "./api";
 import type { OptionUsageColumn } from "./confirm-delete-option";
 import { notifySaveError, throwIfConflict } from "./option-save-error";
@@ -49,7 +48,7 @@ export async function renameOption(params: {
     const res = await authenticatedFetch(getApiUrl(`/option-rename/${column.toLowerCase()}`), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ from, to, options, removed: findRemovedLabels(previous, options) }),
+      body: JSON.stringify({ from, to, options, previous }),
     });
     await throwIfConflict(res);
     if (!res.ok) throw new Error(`status: ${res.status}`);
