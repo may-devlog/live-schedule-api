@@ -19,6 +19,7 @@ import { NotionRelation } from "../components/notion-relation";
 import type { SelectOption } from "../types/select-option";
 import type { Schedule } from "./HomeScreen";
 import {
+  getDefaultOptions,
   loadSelectOptions,
   saveSelectOptions,
 } from "../utils/select-options-storage";
@@ -51,6 +52,7 @@ export default function NewScheduleScreen() {
   const [sellers, setSellers] = useState<SelectOption[]>([]);
   const [statuses, setStatuses] = useState<SelectOption[]>([]);
   const [groups, setGroups] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
 
   // 選択肢を読み込む
   useEffect(() => {
@@ -91,6 +93,7 @@ export default function NewScheduleScreen() {
       setSellers(sellersData);
       setStatuses(statusesData);
       setGroups(groupsData);
+      setOptionsLoaded(true);
     };
     loadOptions();
   }, []);
@@ -495,6 +498,7 @@ export default function NewScheduleScreen() {
         options={categories}
         onValueChange={setCategory}
         onOptionsChange={handleCategoriesChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("CATEGORIES") : undefined}
         placeholder="選択してください"
         isCategory={true}
         optionType="CATEGORIES"
@@ -506,6 +510,7 @@ export default function NewScheduleScreen() {
         options={areas}
         onValueChange={setArea}
         onOptionsChange={handleAreasChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("AREAS") : undefined}
         placeholder="選択してください"
         required={true}
         isPrefecture={true}
@@ -527,6 +532,7 @@ export default function NewScheduleScreen() {
         options={lineupOptions}
         onValueChange={setLineup}
         onOptionsChange={handleLineupOptionsChange}
+        onOptionRenamed={(from, to) => setTarget((current) => (current === from ? to : current))}
         placeholder="選択してください"
         sharedOptionsKey="TARGETS"
         optionType="TARGETS"
@@ -546,6 +552,7 @@ export default function NewScheduleScreen() {
         options={sellers}
         onValueChange={setSeller}
         onOptionsChange={handleSellersChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("SELLERS") : undefined}
         placeholder="選択してください"
         optionType="SELLERS"
       />
@@ -581,6 +588,7 @@ export default function NewScheduleScreen() {
         options={statuses}
         onValueChange={setStatus}
         onOptionsChange={handleStatusesChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("STATUSES") : undefined}
         placeholder="選択してください"
         optionType="STATUSES"
       />

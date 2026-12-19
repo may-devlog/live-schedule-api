@@ -17,6 +17,7 @@ import { NotionSelect } from "../../components/notion-select";
 import { NotionDatePicker } from "../../components/notion-date-picker";
 import type { SelectOption } from "../../types/select-option";
 import {
+  getDefaultStayStatusOptions,
   loadStaySelectOptions,
   saveStaySelectOptions,
 } from "../../utils/select-options-storage";
@@ -25,13 +26,6 @@ import { NotionRelation } from "../../components/notion-relation";
 import type { Schedule } from "../HomeScreen";
 import { AppHeader, PublicFooter } from "../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../contexts/ThemeContext";
-
-// 宿泊ステータス用の固定カラー
-const STAY_STATUS_COLORS: Record<string, string> = {
-  Canceled: "#E5E7EB", // gray
-  Keep: "#BFDBFE",     // blue
-  Done: "#D1FAE5",     // green
-};
 
 type Stay = {
   id: number;
@@ -60,6 +54,7 @@ export default function NewStayScreen() {
   const [scheduleId, setScheduleId] = useState<string | null>(initialScheduleId || null);
   const [allSchedules, setAllSchedules] = useState<Schedule[]>([]);
   const [statuses, setStatuses] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
   const [websiteOptions, setWebsiteOptions] = useState<SelectOption[]>([]);
   const [website, setWebsite] = useState<string | null>(null);
   useEffect(() => {
@@ -85,14 +80,12 @@ export default function NewStayScreen() {
         } catch (error) {
           console.error("Error checking stay status existence:", error);
         }
-        return ["Canceled", "Keep", "Done"].map((str) => ({
-          label: str,
-          color: STAY_STATUS_COLORS[str] ?? undefined,
-        }));
+        return getDefaultStayStatusOptions();
       };
 
       const statusesData = await loadStayStatuses();
       setStatuses(statusesData);
+      setOptionsLoaded(true);
       
       // Website選択肢を取得
       try {
@@ -534,6 +527,7 @@ export default function NewStayScreen() {
         options={statuses}
         onValueChange={setStatus}
         onOptionsChange={handleStatusesChange}
+        defaultOptions={optionsLoaded ? getDefaultStayStatusOptions() : undefined}
         placeholder="選択してください"
         stayOptionType="STATUS"
       />

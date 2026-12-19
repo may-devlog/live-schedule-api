@@ -21,6 +21,7 @@ import { NotionRelation } from "../../../components/notion-relation";
 import type { SelectOption } from "../../../types/select-option";
 import type { Schedule } from "../../HomeScreen";
 import {
+  getDefaultOptions,
   loadSelectOptions,
   saveSelectOptions,
 } from "../../../utils/select-options-storage";
@@ -464,6 +465,7 @@ export default function EditScheduleScreen() {
         options={categories}
         onValueChange={setCategory}
         onOptionsChange={handleCategoriesChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("CATEGORIES") : undefined}
         placeholder="選択してください"
         isCategory={true}
         optionType="CATEGORIES"
@@ -475,6 +477,7 @@ export default function EditScheduleScreen() {
         options={areas}
         onValueChange={setArea}
         onOptionsChange={handleAreasChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("AREAS") : undefined}
         placeholder="選択してください"
         required={true}
         isPrefecture={true}
@@ -496,6 +499,7 @@ export default function EditScheduleScreen() {
         options={lineupOptions}
         onValueChange={setLineup}
         onOptionsChange={handleLineupOptionsChange}
+        onOptionRenamed={(from, to) => setTarget((current) => (current === from ? to : current))}
         placeholder="選択してください"
         sharedOptionsKey="TARGETS"
         optionType="TARGETS"
@@ -515,6 +519,7 @@ export default function EditScheduleScreen() {
         options={sellers}
         onValueChange={setSeller}
         onOptionsChange={handleSellersChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("SELLERS") : undefined}
         placeholder="選択してください"
         optionType="SELLERS"
       />
@@ -550,6 +555,7 @@ export default function EditScheduleScreen() {
         options={statuses}
         onValueChange={setStatus}
         onOptionsChange={handleStatusesChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("STATUSES") : undefined}
         placeholder="選択してください"
         optionType="STATUSES"
       />

@@ -17,6 +17,7 @@ import { NotionSelect } from "../../components/notion-select";
 import { NotionDatePicker } from "../../components/notion-date-picker";
 import type { SelectOption } from "../../types/select-option";
 import {
+  getDefaultOptions,
   loadSelectOptions,
   saveSelectOptions,
 } from "../../utils/select-options-storage";
@@ -57,11 +58,13 @@ export default function NewTrafficScreen() {
   const [scheduleId, setScheduleId] = useState<string | null>(initialScheduleId || null);
   const [allSchedules, setAllSchedules] = useState<Schedule[]>([]);
   const [transportations, setTransportations] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
 
   useEffect(() => {
     const loadOptions = async () => {
       const trans = await loadSelectOptions("TRANSPORTATIONS");
       setTransportations(trans);
+      setOptionsLoaded(true);
     };
     loadOptions();
     
@@ -306,6 +309,7 @@ export default function NewTrafficScreen() {
         options={transportations}
         onValueChange={setTransportation}
         onOptionsChange={handleTransportationsChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("TRANSPORTATIONS") : undefined}
         placeholder="選択してください"
         isTransportation={true}
         optionType="TRANSPORTATIONS"

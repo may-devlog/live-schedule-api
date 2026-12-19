@@ -132,7 +132,7 @@ const DEFAULT_TRANSPORTATIONS = ["✈️ 飛行機", "🚄 新幹線", "🚅 特
 const DEFAULT_GROUPS: string[] = [];
 
 // デフォルト選択肢を取得する関数
-function getDefaultOptions(
+export function getDefaultOptions(
   key: keyof typeof STORAGE_KEYS
 ): SelectOption[] {
   const defaults: Record<keyof typeof STORAGE_KEYS, string[]> = {
@@ -176,6 +176,14 @@ function getDefaultOptions(
     });
   }
   return optionsWithOrder;
+}
+
+// 宿泊ステータスのデフォルト選択肢を取得する関数（ライブ側と違いPendingは含まない）
+export function getDefaultStayStatusOptions(): SelectOption[] {
+  return stringArrayToOptions(["Canceled", "Keep", "Done"]).map((opt, index) => ({
+    ...opt,
+    order: index,
+  }));
 }
 
 // データベースの選択肢にデフォルト選択肢の色情報のみを補完する関数

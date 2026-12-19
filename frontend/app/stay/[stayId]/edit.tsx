@@ -18,6 +18,7 @@ import { NotionSelect } from "../../../components/notion-select";
 import { NotionDatePicker } from "../../../components/notion-date-picker";
 import type { SelectOption } from "../../../types/select-option";
 import {
+  getDefaultStayStatusOptions,
   loadStaySelectOptions,
   saveStaySelectOptions,
 } from "../../../utils/select-options-storage";
@@ -38,13 +39,6 @@ type Stay = {
   status: string;
 };
 
-// 宿泊ステータス用の固定カラー
-const STAY_STATUS_COLORS: Record<string, string> = {
-  Canceled: "#E5E7EB", // gray
-  Keep: "#BFDBFE",     // blue
-  Done: "#D1FAE5",     // green
-};
-
 export default function EditStayScreen() {
   const { colors } = useTheme();
   const styles = getStyles(colors);
@@ -52,6 +46,7 @@ export default function EditStayScreen() {
   const router = useRouter();
 
   const [statuses, setStatuses] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
   const [websiteOptions, setWebsiteOptions] = useState<SelectOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -79,14 +74,12 @@ export default function EditStayScreen() {
         } catch (error) {
           console.error("Error checking stay status existence:", error);
         }
-        return ["Canceled", "Keep", "Done"].map((str) => ({
-          label: str,
-          color: STAY_STATUS_COLORS[str] ?? undefined,
-        }));
+        return getDefaultStayStatusOptions();
       };
 
       const statusesData = await loadStayStatuses();
       setStatuses(statusesData);
+      setOptionsLoaded(true);
       
       // Website選択肢を取得
       try {
@@ -486,6 +479,7 @@ export default function EditStayScreen() {
         options={statuses}
         onValueChange={setStatus}
         onOptionsChange={handleStatusesChange}
+        defaultOptions={optionsLoaded ? getDefaultStayStatusOptions() : undefined}
         placeholder="選択してください"
         stayOptionType="STATUS"
       />

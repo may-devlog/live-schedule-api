@@ -2,6 +2,8 @@ mod apple_billing;
 mod google_play_billing;
 mod share_moderation;
 mod billing_attempts;
+mod option_rename;
+mod option_usage;
 
 #[allow(unused_imports)]
 use axum::{
@@ -9266,6 +9268,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/stay/:id", get(get_stay).put(update_stay))
         .route("/select-options/:type", get(get_select_options).post(save_select_options))
         .route("/stay-select-options/:type", get(get_stay_select_options).post(save_stay_select_options))
+        .route("/option-usage/:column", get(option_usage::get_option_usage))
+        .route("/option-rename/:column", post(option_rename::rename_option))
         .route("/reading", post(get_readings))
         .route("/notifications", get(list_notifications))
         .route("/notifications/:id/read", put(mark_notification_read))
