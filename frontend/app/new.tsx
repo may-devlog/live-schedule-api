@@ -158,9 +158,11 @@ export default function NewScheduleScreen() {
     try {
       if (!saved) await saveSelectOptions("CATEGORIES", newCategories, categories);
       setCategories(newCategories);
+      return true;
     } catch (error) {
       console.error("Failed to save categories:", error);
       notifySaveError(error);
+      return false;
     }
   };
 
@@ -168,9 +170,11 @@ export default function NewScheduleScreen() {
     try {
       if (!saved) await saveSelectOptions("AREAS", newAreas, areas);
       setAreas(newAreas);
+      return true;
     } catch (error) {
       console.error("Failed to save areas:", error);
       notifySaveError(error);
+      return false;
     }
   };
 
@@ -180,9 +184,11 @@ export default function NewScheduleScreen() {
       if (!saved) await saveSelectOptions("TARGETS", newLineupOptions, lineupOptions);
       setLineupOptions(newLineupOptions);
       setTargets(newLineupOptions); // Targetも同じ選択肢を使用
+      return true;
     } catch (error) {
       console.error("Failed to save lineup options:", error);
       notifySaveError(error);
+      return false;
     }
   };
 
@@ -190,9 +196,11 @@ export default function NewScheduleScreen() {
     try {
       if (!saved) await saveSelectOptions("SELLERS", newSellers, sellers);
       setSellers(newSellers);
+      return true;
     } catch (error) {
       console.error("Failed to save sellers:", error);
       notifySaveError(error);
+      return false;
     }
   };
 
@@ -200,9 +208,11 @@ export default function NewScheduleScreen() {
     try {
       if (!saved) await saveSelectOptions("STATUSES", newStatuses, statuses);
       setStatuses(newStatuses);
+      return true;
     } catch (error) {
       console.error("Failed to save statuses:", error);
       notifySaveError(error);
+      return false;
     }
   };
 
@@ -210,9 +220,11 @@ export default function NewScheduleScreen() {
     try {
       if (!saved) await saveSelectOptions("GROUPS", newGroups, groups);
       setGroups(newGroups);
+      return true;
     } catch (error) {
       console.error("Failed to save groups:", error);
       notifySaveError(error);
+      return false;
     }
   };
 

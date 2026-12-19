@@ -26,8 +26,8 @@ type NotionMultiSelectProps = {
   value: string | null; // カンマ区切りの文字列
   options: SelectOption[];
   onValueChange: (value: string | null) => void;
-  // savedがtrueのときはサーバーに保存済みなので、画面の一覧にだけ反映する
-  onOptionsChange: (options: SelectOption[], saved?: boolean) => void;
+  // 保存できたかを返す。savedがtrueのときはサーバーに保存済みなので、画面の一覧にだけ反映する
+  onOptionsChange: (options: SelectOption[], saved?: boolean) => Promise<boolean>;
   placeholder?: string;
   required?: boolean;
   sharedOptionsKey?: string; // 選択肢を共有するキー（例: "TARGETS"）
@@ -77,7 +77,7 @@ export function NotionMultiSelect({
     if (showModal) openCount.current += 1;
   }, [showModal]);
   // 通信の結果を待つ間は、同じ一覧を書き換える操作を受け付けない
-  const busy = isRenaming || checkingLabel !== null;
+  const busy = isRenaming || isSaving || checkingLabel !== null;
 
   // 選択されたオプションを取得（選択順を保持）
   const selectedOptions = selectedValues
@@ -205,7 +205,7 @@ export function NotionMultiSelect({
 
       // データは変更済みのため、「キャンセル」で一覧だけ元に戻らないよう親にも反映する
       setTempOptions(updatedOptions);
-      onOptionsChange(updatedOptions, true);
+      await onOptionsChange(updatedOptions, true);
       onOptionRenamed?.(oldLabel, newLabel);
 
       // 選択されていた場合は選択も更新（まとめた結果の重複は除く）
@@ -253,12 +253,18 @@ export function NotionMultiSelect({
     onValueChange(null);
   };
 
-  const handleConfirm = () => {
+  const handleConfirm = async () => {
     if (busy) return;
-    // モーダルを閉じる前にonOptionsChangeを呼び出す
-    // これにより、親コンポーネントがデータベースに保存する
-    // エラーハンドリングは親コンポーネントで行われる
-    onOptionsChange(tempOptions);
+    // 一覧を変更した場合は親コンポーネントが保存する。できなければ、開いたままにして変更を残す
+    // （エラーの表示は親コンポーネントで行われる）
+    if (tempOptions !== options) {
+      setIsSaving(true);
+      try {
+        if (!(await onOptionsChange(tempOptions))) return;
+      } finally {
+        setIsSaving(false);
+      }
+    }
     setShowModal(false);
   };
 
@@ -310,7 +316,7 @@ export function NotionMultiSelect({
       await saveSelectOptions(optionType, updatedOptions, options, isKanaOrder ? 'kana' : 'custom');
       Alert.alert("保存完了", "並び順を保存しました");
       setTempOptions(updatedOptions);
-      onOptionsChange(updatedOptions, true); // 保存済みの内容を親の一覧にも反映する
+      await onOptionsChange(updatedOptions, true); // 保存済みの内容を親の一覧にも反映する
     } catch (error) {
       console.error("Failed to save order:", error);
       notifySaveError(error, "並び順の保存に失敗しました");
@@ -412,7 +418,7 @@ export function NotionMultiSelect({
                     <TouchableOpacity
                       style={styles.saveButton}
                       onPress={handleSaveOrder}
-                      disabled={isSaving}
+                      disabled={busy}
                     >
                       <Text style={styles.saveButtonText}>
                         {isSaving ? "保存中..." : "保存"}

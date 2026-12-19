@@ -205,9 +205,11 @@ export default function NewStayScreen() {
     try {
       if (!saved) await saveStaySelectOptions("STATUS", newStatuses, statuses);
       setStatuses(newStatuses);
+      return true;
     } catch (error) {
       console.error("Error saving stay statuses:", error);
       notifySaveError(error);
+      return false;
     }
   };
 
@@ -215,9 +217,11 @@ export default function NewStayScreen() {
     try {
       if (!saved) await saveStaySelectOptions("WEBSITE", newOptions, websiteOptions);
       setWebsiteOptions(newOptions);
+      return true;
     } catch (error) {
       console.error("Failed to save website options:", error);
       notifySaveError(error);
+      return false;
     }
   };
 

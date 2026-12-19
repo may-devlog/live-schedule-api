@@ -136,9 +136,11 @@ export default function NewTrafficScreen() {
     try {
       if (!saved) await saveSelectOptions("TRANSPORTATIONS", newTransportations, transportations);
       setTransportations(newTransportations);
+      return true;
     } catch (error) {
       console.error("Failed to save transportations:", error);
       notifySaveError(error);
+      return false;
     }
   };
 

@@ -549,6 +549,17 @@ async function loadStoredStaySelectOptions(
   return [];
 }
 
+// サーバーへの保存に成功したあと、端末のキャッシュを更新する
+// 失敗しても保存は済んでいるため、エラーにしない（画面が古い一覧のままになり、次の保存が競合になるのを防ぐ）
+async function updateCache(entries: Record<string, string>): Promise<void> {
+  try {
+    const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+    for (const [key, value] of Object.entries(entries)) await AsyncStorage.setItem(key, value);
+  } catch (error) {
+    console.warn("[SelectOptions] Failed to update the local cache:", error);
+  }
+}
+
 // 選択肢を保存する（データベースに保存し、成功した場合のみローカルストレージにも保存）
 // previousには画面が変更前に持っていた一覧を渡す。サーバーに保存済みの一覧と
 // 違う場合（別の端末で変更された場合など）は、上書きせずにOptionConflictErrorになる
@@ -594,13 +605,14 @@ export async function saveSelectOptions(
   }
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存（キャッシュ）
-  const result = await res.json();
+  const result = await res.json().catch(() => null);
   console.log(`[SelectOptions] Successfully saved ${key} to database:`, result);
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存
-  await AsyncStorage.setItem(STORAGE_KEYS[key], JSON.stringify(options));
-  await AsyncStorage.setItem(`${STORAGE_KEYS[key]}_sort_order`, finalSortOrder);
-  console.log(`[SelectOptions] Saved ${key} to local storage`);
+  await updateCache({
+    [STORAGE_KEYS[key]]: JSON.stringify(options),
+    [`${STORAGE_KEYS[key]}_sort_order`]: finalSortOrder,
+  });
 }
 
 // 選択肢の並び順を取得する
@@ -681,11 +693,10 @@ export async function saveSelectOptionsSortOrder(
   }
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存（キャッシュ）
-  const result = await res.json();
+  const result = await res.json().catch(() => null);
   console.log(`[SelectOptions] Successfully saved sort order for ${key} to database:`, result);
   
-  await AsyncStorage.setItem(`${STORAGE_KEYS[key]}_sort_order`, sortOrder);
-  console.log(`[SelectOptions] Saved sort order for ${key} to local storage`);
+  await updateCache({ [`${STORAGE_KEYS[key]}_sort_order`]: sortOrder });
 }
 
 // ホテル用選択肢を保存する（データベースに保存し、成功した場合のみローカルストレージにも保存）
@@ -697,7 +708,6 @@ export async function saveStaySelectOptions(
 ): Promise<void> {
   // 動的インポートで循環依存を回避
   const { authenticatedFetch, getApiUrl } = await import("./api");
-  const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
   // まずデータベースに保存
   const url = getApiUrl(`/stay-select-options/${key}`);
   const payload = { options, previous };
@@ -721,12 +731,11 @@ export async function saveStaySelectOptions(
   }
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存（キャッシュ）
-  const result = await res.json();
+  const result = await res.json().catch(() => null);
   console.log(`[StaySelectOptions] Successfully saved ${key} to database:`, result);
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存
-  await AsyncStorage.setItem(STAY_STORAGE_KEYS[key], JSON.stringify(options));
-  console.log(`[StaySelectOptions] Saved ${key} to local storage`);
+  await updateCache({ [STAY_STORAGE_KEYS[key]]: JSON.stringify(options) });
 }
 
 // ホテル用選択肢の並び順を取得する

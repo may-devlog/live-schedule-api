@@ -1410,6 +1410,20 @@ fn extract_token_from_header(headers: &HeaderMap) -> Result<String, StatusCode> 
     }
 }
 
+// DISABLE_AUTHのときに使うユーザー。すべてのAPIが同じユーザーを対象にするよう、ここだけで決める
+// DEFAULT_USER_ID、DEFAULT_USER_EMAILのユーザー、最初のユーザーの順に探し、無ければ1とする
+async fn default_user_id(pool: &Pool<Sqlite>) -> i32 {
+    if let Ok(id) = std::env::var("DEFAULT_USER_ID") {
+        return id.parse().unwrap_or(1);
+    }
+    if let Ok(email) = std::env::var("DEFAULT_USER_EMAIL") {
+        if let Some(id) = get_user_id_by_email(pool, &email).await {
+            return id;
+        }
+    }
+    get_first_user_id(pool).await.unwrap_or(1)
+}
+
 // 認証済みユーザーIDを取得するextractor
 struct AuthenticatedUser {
     user_id: i32,
@@ -1429,22 +1443,14 @@ where
         // 認証を一時的に無効化（環境変数DISABLE_AUTHが設定されている場合）
         // TODO: エラーが解消したら、この条件を削除して認証を有効化する
         if std::env::var("DISABLE_AUTH").is_ok() {
-            // 認証をスキップして、環境変数DEFAULT_USER_IDまたはDEFAULT_USER_EMAILからユーザーIDを取得
-            // まずDEFAULT_USER_IDを確認、なければDEFAULT_USER_EMAILから取得を試みる
-            // どちらも設定されていない場合は、デフォルトの1を使用（データベースから取得は後で実装）
-            let default_user_id = if let Ok(user_id_str) = std::env::var("DEFAULT_USER_ID") {
-                user_id_str.parse::<i32>().ok().unwrap_or(1)
-            } else if let Ok(email) = std::env::var("DEFAULT_USER_EMAIL") {
-                // メールアドレスからユーザーIDを取得（この関数は後で実装）
-                // 今はデフォルトの1を使用
-                println!("[AUTH DISABLED] DEFAULT_USER_EMAIL is set to: {}", email);
-                println!("[AUTH DISABLED] Note: User ID lookup by email is not yet implemented, using default user_id=1");
-                1
-            } else {
-                1 // デフォルトは1
-            };
-            println!("[AUTH DISABLED] Skipping authentication, using user_id={}", default_user_id);
-            return Ok(AuthenticatedUser { user_id: default_user_id });
+            let pool = parts
+                .extensions
+                .get::<Pool<Sqlite>>()
+                .cloned()
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let user_id = default_user_id(&pool).await;
+            println!("[AUTH DISABLED] Skipping authentication, using user_id={}", user_id);
+            return Ok(AuthenticatedUser { user_id });
         }
         
         // 通常の認証処理（コードは残しておく）
@@ -7408,26 +7414,7 @@ async fn get_select_options(
     Path(option_type): Path<String>,
     Extension(pool): Extension<Pool<Sqlite>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    // DISABLE_AUTHが有効な場合、データベースから実際のユーザーIDを取得
-    let actual_user_id = if std::env::var("DISABLE_AUTH").is_ok() {
-        // 環境変数DEFAULT_USER_IDが設定されている場合はそれを使用
-        if let Ok(user_id_str) = std::env::var("DEFAULT_USER_ID") {
-            user_id_str.parse::<i32>().ok().unwrap_or(user.user_id)
-        } else if let Ok(email) = std::env::var("DEFAULT_USER_EMAIL") {
-            // メールアドレスからユーザーIDを取得
-            if let Some(user_id) = get_user_id_by_email(&pool, &email).await {
-                user_id
-            } else {
-                // メールアドレスが見つからない場合、データベースから最初のユーザーIDを取得
-                get_first_user_id(&pool).await.unwrap_or(user.user_id)
-            }
-        } else {
-            // 環境変数が設定されていない場合、データベースから最初のユーザーIDを取得
-            get_first_user_id(&pool).await.unwrap_or(user.user_id)
-        }
-    } else {
-        user.user_id
-    };
+    let actual_user_id = user.user_id;
     
     eprintln!("[GetSelectOptions] User ID (i32): {}, Actual User ID: {}, Option Type: {}", 
         user.user_id, actual_user_id, option_type);
@@ -7483,26 +7470,7 @@ async fn save_select_options(
     Extension(pool): Extension<Pool<Sqlite>>,
     Json(payload): Json<SelectOptionsRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    // DISABLE_AUTHが有効な場合、データベースから実際のユーザーIDを取得
-    let actual_user_id = if std::env::var("DISABLE_AUTH").is_ok() {
-        // 環境変数DEFAULT_USER_IDが設定されている場合はそれを使用
-        if let Ok(user_id_str) = std::env::var("DEFAULT_USER_ID") {
-            user_id_str.parse::<i32>().ok().unwrap_or(user.user_id)
-        } else if let Ok(email) = std::env::var("DEFAULT_USER_EMAIL") {
-            // メールアドレスからユーザーIDを取得
-            if let Some(user_id) = get_user_id_by_email(&pool, &email).await {
-                user_id
-            } else {
-                // メールアドレスが見つからない場合、データベースから最初のユーザーIDを取得
-                get_first_user_id(&pool).await.unwrap_or(user.user_id)
-            }
-        } else {
-            // 環境変数が設定されていない場合、データベースから最初のユーザーIDを取得
-            get_first_user_id(&pool).await.unwrap_or(user.user_id)
-        }
-    } else {
-        user.user_id
-    };
+    let actual_user_id = user.user_id;
     
     let user_id_i64 = actual_user_id as i64;
     eprintln!("[SaveSelectOptions] User ID (i32): {}, User ID (i64): {}, Option Type: {}, Options Count: {}", 
@@ -7752,22 +7720,7 @@ async fn get_stay_select_options(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let option_type = normalize_stay_option_type(&option_type)
         .ok_or_else(invalid_stay_option_type)?;
-    // DISABLE_AUTHが有効な場合、データベースから実際のユーザーIDを取得
-    let actual_user_id = if std::env::var("DISABLE_AUTH").is_ok() {
-        if let Ok(user_id_str) = std::env::var("DEFAULT_USER_ID") {
-            user_id_str.parse::<i32>().ok().unwrap_or(user.user_id)
-        } else if let Ok(email) = std::env::var("DEFAULT_USER_EMAIL") {
-            if let Some(user_id) = get_user_id_by_email(&pool, &email).await {
-                user_id
-            } else {
-                get_first_user_id(&pool).await.unwrap_or(user.user_id)
-            }
-        } else {
-            get_first_user_id(&pool).await.unwrap_or(user.user_id)
-        }
-    } else {
-        user.user_id
-    };
+    let actual_user_id = user.user_id;
     
     let row: Option<(String,)> = sqlx::query_as::<_, (String,)>(
         "SELECT options_json FROM stay_select_options WHERE user_id = ? AND option_type = ?"
@@ -7819,22 +7772,7 @@ async fn save_stay_select_options(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let option_type = normalize_stay_option_type(&option_type)
         .ok_or_else(invalid_stay_option_type)?;
-    // DISABLE_AUTHが有効な場合、データベースから実際のユーザーIDを取得
-    let actual_user_id = if std::env::var("DISABLE_AUTH").is_ok() {
-        if let Ok(user_id_str) = std::env::var("DEFAULT_USER_ID") {
-            user_id_str.parse::<i32>().ok().unwrap_or(user.user_id)
-        } else if let Ok(email) = std::env::var("DEFAULT_USER_EMAIL") {
-            if let Some(user_id) = get_user_id_by_email(&pool, &email).await {
-                user_id
-            } else {
-                get_first_user_id(&pool).await.unwrap_or(user.user_id)
-            }
-        } else {
-            get_first_user_id(&pool).await.unwrap_or(user.user_id)
-        }
-    } else {
-        user.user_id
-    };
+    let actual_user_id = user.user_id;
     
     let user_id_i64 = actual_user_id as i64;
     option_store::save(

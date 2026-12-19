@@ -16,15 +16,19 @@ fn saved_canceled(option: &Value) -> Option<bool> {
 // ステータスがキャンセルの枠の選択肢か。options_jsonには持ち主の選択肢の一覧を渡す
 // 名前の変更と行き違って誤判定しないよう、statusと同じSQLで取得した一覧を使うこと
 pub fn is_canceled(status: &str, options_json: Option<&str>) -> bool {
-    let status = status.trim();
     let options: Vec<Value> = options_json
         .and_then(|json| serde_json::from_str(json).ok())
         .unwrap_or_default();
-    options
-        .iter()
-        .filter(|o| o["label"].as_str().is_some_and(|l| l.trim() == status))
-        .find_map(saved_canceled)
-        .unwrap_or(status == CANCELED_LABEL)
+    let find = |matches: &dyn Fn(&str) -> bool| {
+        options
+            .iter()
+            .filter(|o| o["label"].as_str().is_some_and(matches))
+            .find_map(saved_canceled)
+    };
+    // 空白だけが違う選択肢があり得るため、完全に一致するものを優先する
+    find(&|label| label == status)
+        .or_else(|| find(&|label| label.trim() == status.trim()))
+        .unwrap_or(status.trim() == CANCELED_LABEL)
 }
 
 // 枠を知らない古いアプリが選択肢を保存しても枠が消えないよう、保存済みの同じ名前の選択肢から補う
@@ -59,6 +63,14 @@ mod tests {
             assert!(is_canceled("Canceled", json));
             assert!(!is_canceled("中止", json));
         }
+    }
+
+    #[test]
+    fn prefers_exact_label_over_trimmed_one() {
+        let saved = Some(r#"[{"label":"中止","group":"canceled"},{"label":" 中止 ","group":"booked"}]"#);
+        assert!(!is_canceled(" 中止 ", saved));
+        assert!(is_canceled("中止", saved));
+        assert!(is_canceled("中止　", saved));
     }
 
     #[test]

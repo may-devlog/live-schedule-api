@@ -32,7 +32,9 @@ export function getStatusGroups(kind: StatusKind): StatusGroup[] {
 // 選択肢の枠を返す。判断できない場合は先頭の枠（ライブは保留、宿泊は予約済み）
 export function getStatusGroup(option: SelectOption, kind: StatusKind): StatusGroup {
   const groups = STATUS_GROUPS[kind];
-  const group = option.group ?? GROUP_BY_LABEL[option.label.trim()];
+  // 空文字など無効な枠は、サーバーと同じく名前から判断する
+  const isValid = option.group !== undefined && option.group in STATUS_GROUP_LABELS;
+  const group = isValid ? option.group : GROUP_BY_LABEL[option.label.trim()];
   return group && groups.includes(group) ? group : groups[0];
 }
 

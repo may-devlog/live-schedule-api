@@ -57,20 +57,21 @@ fn labels(options: &[Value]) -> Vec<&str> {
 }
 
 // 画面が持っていた一覧が、保存済みの一覧と同じ内容か。並び順の違いは問わない
-// 色と枠は画面が読み込み時に補うことがあるため、両方にある場合だけ比べる
+// 保存済みの一覧に無い色と枠は、画面が読み込み時に補うため比べない
 fn is_same_list(saved: &[Value], previous: &[Value]) -> bool {
-    let find = |list: &[Value], label: &str| {
-        list.iter().find(|o| o["label"].as_str().map(str::trim) == Some(label)).cloned()
-    };
-    let text = |option: &Value, key: &str| option[key].as_str().filter(|v| !v.is_empty()).map(str::to_string);
-    labels(previous).iter().all(|label| find(saved, label).is_some())
-        && labels(saved).iter().all(|label| {
-            let (Some(a), Some(b)) = (find(saved, label), find(previous, label)) else {
-                return false;
-            };
-            ["color", "group"].iter().all(|key| match (text(&a, key), text(&b, key)) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
+    fn find<'a>(list: &'a [Value], option: &Value) -> Option<&'a Value> {
+        list.iter().find(|o| o["label"] == option["label"])
+    }
+    fn text<'a>(option: &'a Value, key: &str) -> Option<&'a str> {
+        option[key].as_str().filter(|v| !v.is_empty())
+    }
+    previous.iter().all(|option| find(saved, option).is_some())
+        && saved.iter().all(|option| {
+            find(previous, option).is_some_and(|known| {
+                ["color", "group"].iter().all(|key| {
+                    let value = text(option, key);
+                    value.is_none() || value == text(known, key)
+                })
             })
         })
 }
@@ -156,13 +157,16 @@ mod tests {
     }
 
     #[test]
-    fn compares_colors_and_groups_only_when_both_have_them() {
+    fn ignores_only_colors_and_groups_missing_from_the_saved_list() {
         let saved = [json!({"label":"A","color":"#111","group":"canceled"}), json!({"label":"Keep"})];
-        let same = [json!({"label":"Keep","color":"#222","group":"booked"}), json!({"label":" A ","color":"#111","group":"canceled"})];
+        let same = [json!({"label":"Keep","color":"#222","group":"booked"}), json!({"label":"A","color":"#111","group":"canceled"})];
         assert!(is_same_list(&saved, &same));
         for (key, value) in [("color", "#999"), ("group", "done")] {
             let mut stale = same.clone();
             stale[1][key] = json!(value);
+            assert!(!is_same_list(&saved, &stale));
+            // 別の端末で付けた色や枠を、画面が知らない場合
+            stale[1].as_object_mut().unwrap().remove(key);
             assert!(!is_same_list(&saved, &stale));
         }
     }
@@ -193,7 +197,9 @@ mod tests {
         assert!(matches!(stale, Err(StoreError::Changed)));
         let used = save(&pool, 1, list(false, "categories", &["B"], Some(&["A", "B"]))).await;
         assert!(matches!(used, Err(StoreError::InUse)));
-        let used = save(&pool, 1, list(true, "STATUS", &[], Some(&["中止"]))).await;
+        let mut stay = list(true, "STATUS", &[], None);
+        stay.previous = Some(vec![json!({"label": "中止", "group": "canceled"})]);
+        let used = save(&pool, 1, stay).await;
         assert!(matches!(used, Err(StoreError::InUse)));
         assert_eq!(saved(categories).await, r#"[{"label":"A"},{"label":"B"}]kana"#);
 

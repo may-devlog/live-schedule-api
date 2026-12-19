@@ -147,8 +147,8 @@ type NotionSelectProps = {
   value?: string | null;
   options: SelectOption[];
   onValueChange: (value: string | null) => void;
-  // savedがtrueのときはサーバーに保存済みなので、画面の一覧にだけ反映する
-  onOptionsChange?: (options: SelectOption[], saved?: boolean) => void;
+  // 保存できたかを返す。savedがtrueのときはサーバーに保存済みなので、画面の一覧にだけ反映する
+  onOptionsChange?: (options: SelectOption[], saved?: boolean) => Promise<boolean>;
   placeholder?: string;
   required?: boolean;
   isPrefecture?: boolean; // 都道府県選択肢かどうか
@@ -230,7 +230,18 @@ export function NotionSelect({
     return () => latest.current.modalVisible && openCount.current === opened;
   };
   // 通信の結果を待つ間は、同じ一覧を書き換える操作を受け付けない
-  const busy = isRenaming || checkingLabel !== null;
+  const busy = isRenaming || isSaving || checkingLabel !== null;
+
+  // 一覧を保存し、できたかを返す
+  const saveOptions = async (updated: SelectOption[]): Promise<boolean> => {
+    if (!onOptionsChange) return false;
+    setIsSaving(true);
+    try {
+      return await onOptionsChange(updated);
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   // optionsが変更されたとき、または五十音順/カスタム順が切り替わったときにdisplayedOptionsを更新
   useEffect(() => {
@@ -339,7 +350,7 @@ export function NotionSelect({
           if (!confirmed) return;
         }
       }
-      onOptionsChange(appendOption(options, newOption)); // 最後に追加
+      if (!(await saveOptions(appendOption(options, newOption)))) return; // 最後に追加
       onValueChange(newOption.label);
       setNewOptionText("");
       setFormGroup(null);
@@ -390,13 +401,15 @@ export function NotionSelect({
     // 「キャンセル」の枠に入る、または枠から出る場合は、使用中のデータへの影響を確認する
     if (statusKind) {
       const updated = updatedOptions.find((opt) => opt.label === newLabel);
-      const wasCanceled = editing.group === "canceled";
       const toCanceled = updated?.group === "canceled";
-      if (wasCanceled !== toCanceled) {
+      // 変更後の名前が一覧に無くても、登録済みのデータで使われていることがあるため、両方の名前を調べる
+      for (const usedLabel of new Set([oldLabel, newLabel])) {
+        const current = options.find((opt) => opt.label === usedLabel) ?? { label: usedLabel };
+        if ((getStatusGroup(current, statusKind) === "canceled") === toCanceled) continue;
         setIsRenaming(true);
         const confirmed = await confirmCanceledChange({
           kind: statusKind,
-          label: oldLabel,
+          label: usedLabel,
           toCanceled,
           isOpen: trackOpen(),
         });
@@ -421,7 +434,11 @@ export function NotionSelect({
       if (!renamed) return;
     }
 
-    onOptionsChange(updatedOptions, isRename); // 名前の変更では一覧も保存済み
+    if (isRename) {
+      await onOptionsChange(updatedOptions, true); // 名前の変更では一覧も保存済み
+    } else if (!(await saveOptions(updatedOptions))) {
+      return;
+    }
     if (latest.current.value === oldLabel) {
       onValueChange(newLabel);
     }
@@ -453,7 +470,7 @@ export function NotionSelect({
     setCheckingLabel(null);
     if (!confirmed) return;
 
-    onOptionsChange(latest.current.options.filter((opt) => opt.label !== label));
+    if (!(await saveOptions(latest.current.options.filter((opt) => opt.label !== label)))) return;
     if (latest.current.value === label) {
       onValueChange(null);
     }
@@ -468,7 +485,7 @@ export function NotionSelect({
     const title = "デフォルト選択肢を復元";
     const names = missingDefaults.map((opt) => `「${opt.label}」`).join("");
     const message = `${names}を追加します。今ある選択肢や並び順は変わりません。`;
-    const restore = () => onOptionsChange(missingDefaults.reduce(appendOption, options));
+    const restore = () => void saveOptions(missingDefaults.reduce(appendOption, options));
 
     if (Platform.OS === "web") {
       if (window.confirm(`${title}\n\n${message}`)) restore();
@@ -508,14 +525,14 @@ export function NotionSelect({
     if (!onOptionsChange || busy) return;
     const updatedOptions = moveOption(options, option.label, -1);
     if (!updatedOptions) return;
-    onOptionsChange(updatedOptions);
+    void saveOptions(updatedOptions);
   };
 
   const handleMoveDown = (option: SelectOption) => {
     if (!onOptionsChange || busy) return;
     const updatedOptions = moveOption(options, option.label, 1);
     if (!updatedOptions) return;
-    onOptionsChange(updatedOptions);
+    void saveOptions(updatedOptions);
   };
 
   // 保存ボタンのハンドラー
@@ -540,8 +557,8 @@ export function NotionSelect({
       } else if (optionType && saveSelect) {
         await saveSelect(optionType, updatedOptions, options, sortOrder);
       }
+      await onOptionsChange(updatedOptions, true);
       Alert.alert("保存完了", "並び順を保存しました");
-      onOptionsChange(updatedOptions, true);
     } catch (error) {
       console.error("Failed to save order:", error);
       notifySaveError(error, "並び順の保存に失敗しました");
@@ -634,7 +651,7 @@ export function NotionSelect({
                   <TouchableOpacity
                     style={[
                       styles.updateButton,
-                      (!newOptionText.trim() || isRenaming) && styles.updateButtonDisabled,
+                      (!newOptionText.trim() || busy) && styles.updateButtonDisabled,
                     ]}
                     onPress={(e) => {
                       // 更新ボタンのクリックでモーダルが閉じないようにする
@@ -643,7 +660,7 @@ export function NotionSelect({
                       }
                       handleUpdateOption();
                     }}
-                    disabled={!newOptionText.trim() || isRenaming}
+                    disabled={!newOptionText.trim() || busy}
                   >
                     <Text style={styles.updateButtonText}>{isRenaming ? "更新中..." : "更新"}</Text>
                   </TouchableOpacity>
@@ -822,7 +839,7 @@ export function NotionSelect({
                     <TouchableOpacity
                       style={styles.saveButton}
                       onPress={handleSaveOrder}
-                      disabled={isSaving}
+                      disabled={busy}
                     >
                       <Text style={styles.saveButtonText}>
                         {isSaving ? "保存中..." : "保存"}
