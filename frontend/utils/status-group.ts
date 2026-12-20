@@ -38,6 +38,16 @@ export function getStatusGroup(option: SelectOption, kind: StatusKind): StatusGr
   return group && groups.includes(group) ? group : groups[0];
 }
 
+// この名前を使うデータがキャンセル扱いになるか。サーバーと同じく、完全に一致する選択肢を優先し、
+// 無ければ前後の空白を除いて一致する選択肢、それも無ければ名前から判断する
+export function isCanceledLabel(label: string, options: SelectOption[], kind: StatusKind): boolean {
+  const option =
+    options.find((opt) => opt.label === label) ??
+    options.find((opt) => opt.label.trim() === label.trim()) ??
+    { label };
+  return getStatusGroup(option, kind) === "canceled";
+}
+
 // すべての選択肢に枠を設定し、枠の順・枠の中の並び順でorderを0から振り直す
 export function normalizeStatusOptions(options: SelectOption[], kind: StatusKind): SelectOption[] {
   const sorted = sortByOrder(options).map((opt) => ({ ...opt, group: getStatusGroup(opt, kind) }));

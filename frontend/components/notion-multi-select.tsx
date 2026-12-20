@@ -80,6 +80,8 @@ export function NotionMultiSelect({
   // 一覧を開くたびに変わる番号。通信中に開き直された一覧に、前の操作の続きを出さないために使う
   const openCount = useRef(0);
   const valueAtOpen = useRef<string | null>(null); // 一覧を開いたときの選択。「キャンセル」で戻すために使う
+  // 選択中に削除した名前。枠の外を押して閉じ、削除を取り消すときに選択へ戻す
+  const deletedWhileSelected = useRef(new Set<string>());
   useEffect(() => {
     if (showModal) openCount.current += 1;
   }, [showModal]);
@@ -265,7 +267,10 @@ export function NotionMultiSelect({
     // 選択されていた場合は選択からも削除
     const currentValues = splitValues(latest.current.value);
     if (currentValues.includes(label)) {
+      deletedWhileSelected.current.add(label);
       onValueChange(joinValues(currentValues.filter((v) => v !== label)));
+    } else {
+      deletedWhileSelected.current.delete(label);
     }
   };
 
@@ -275,6 +280,7 @@ export function NotionMultiSelect({
 
   const handleOpen = () => {
     valueAtOpen.current = value;
+    deletedWhileSelected.current.clear();
     setShowModal(true);
   };
 
@@ -289,7 +295,7 @@ export function NotionMultiSelect({
   const handleDismiss = () => {
     const has = (list: SelectOption[], label: string) => list.some((opt) => opt.label === label);
     const kept = selectedValues.filter((v) => has(options, v) || !has(tempOptions, v));
-    const restored = splitValues(valueAtOpen.current).filter(
+    const restored = [...deletedWhileSelected.current].filter(
       (v) => has(options, v) && !has(tempOptions, v) && !kept.includes(v)
     );
     const next = joinValues([...kept, ...restored]);

@@ -52,8 +52,8 @@ pub async fn begin(pool: &Pool<Sqlite>) -> Result<Transaction<'static, Sqlite>, 
     Ok(tx)
 }
 
-fn labels(options: &[Value]) -> Vec<&str> {
-    options.iter().filter_map(|o| o["label"].as_str()).map(str::trim).collect()
+pub fn labels(options: &[Value]) -> Vec<&str> {
+    options.iter().filter_map(|o| o["label"].as_str()).collect()
 }
 
 // 画面が持っていた一覧が、保存済みの一覧と同じ内容か。並び順の違いは問わない
@@ -112,7 +112,7 @@ pub async fn write(conn: &mut SqliteConnection, user_id: i64, mut list: OptionLi
         } else {
             list.option_type.clone()
         };
-        if !dropped.is_empty() && option_usage::any_in_use(&mut *conn, user_id, &column, &dropped).await? {
+        if !dropped.is_empty() && option_usage::any_in_use(&mut *conn, user_id, &column, &dropped, &kept).await? {
             return Err(StoreError::InUse);
         }
     }
@@ -202,6 +202,12 @@ mod tests {
         let used = save(&pool, 1, stay).await;
         assert!(matches!(used, Err(StoreError::InUse)));
         assert_eq!(saved(categories).await, r#"[{"label":"A"},{"label":"B"}]kana"#);
+
+        // 空白だけが違う選択肢が残る場合も、使用中のほうは消せず、未使用のほうは消せる
+        sqlx::query(r#"UPDATE select_options SET options_json = '[{"label":"A"},{"label":" A "},{"label":"B"}]'"#).execute(&pool).await.unwrap();
+        let used = save(&pool, 1, list(false, "categories", &[" A ", "B"], Some(&["A", " A ", "B"]))).await;
+        assert!(matches!(used, Err(StoreError::InUse)));
+        save(&pool, 1, list(false, "categories", &["A", "B"], Some(&["A", " A ", "B"]))).await.unwrap();
 
         // 未使用のBは消せる。並び順の設定は維持する
         save(&pool, 1, list(false, "categories", &["A", "C"], Some(&["B", "A"]))).await.unwrap();

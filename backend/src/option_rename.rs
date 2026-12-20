@@ -12,6 +12,7 @@ use sqlx::{Pool, Sqlite};
 
 use crate::{
     option_store::{self, OptionList, StoreError},
+    option_usage::refers_to,
     AuthenticatedUser, ErrorResponse,
 };
 
@@ -53,15 +54,15 @@ fn column(name: &str) -> Option<Column> {
 }
 
 // カンマ区切りの中の名前を置き換える。変更が無ければNone
-// 置き換え後に同じ名前が重複する場合は1つにまとめる
-fn rename_in_list(list: &str, from: &str, to: &str) -> Option<String> {
+// 置き換え後に同じ名前が重複する場合は1つにまとめる。othersは名前を変えない選択肢
+fn rename_in_list(list: &str, from: &str, to: &str, others: &[&str]) -> Option<String> {
     let names: Vec<&str> = list.split(',').map(str::trim).filter(|v| !v.is_empty()).collect();
-    if !names.contains(&from) {
+    if !names.iter().any(|name| refers_to(name, from, others)) {
         return None;
     }
     let mut result: Vec<&str> = Vec::with_capacity(names.len());
     for name in names {
-        let name = if name == from { to } else { name };
+        let name = if refers_to(name, from, others) { to } else { name };
         if name != to || !result.contains(&to) {
             result.push(name);
         }
@@ -71,7 +72,7 @@ fn rename_in_list(list: &str, from: &str, to: &str) -> Option<String> {
 
 fn validate(name: &str, from: &str, to: &str, options: &[serde_json::Value]) -> Result<(), &'static str> {
     let has = |label: &str| options.iter().any(|o| o["label"].as_str() == Some(label));
-    if from.is_empty() || to.is_empty() || from == to {
+    if from.trim().is_empty() || to.is_empty() || from == to {
         return Err("Invalid option name");
     }
     if !has(to) || has(from) {
@@ -107,6 +108,7 @@ async fn rename(
     } else {
         "schedule_id IN (SELECT id FROM schedules WHERE user_id = ?)"
     };
+    let others: Vec<&str> = option_store::labels(&previous).into_iter().filter(|l| *l != from).collect();
     let mut updated = 0;
     for field in fields {
         let table = column.table;
@@ -118,11 +120,10 @@ async fn rename(
         .await?;
         let update_sql = format!("UPDATE {table} SET {field} = ?, updated_at = ? WHERE id = ?");
         for (id, value) in rows {
-            // 使用件数の確認と同じく、前後の空白（全角を含む）を除いて比べる
             let renamed = if field == "lineup" {
-                rename_in_list(&value, from, to)
+                rename_in_list(&value, from, to, &others)
             } else {
-                (value.trim() == from).then(|| to.to_string())
+                refers_to(&value, from, &others).then(|| to.to_string())
             };
             if let Some(renamed) = renamed {
                 sqlx::query(&update_sql).bind(renamed).bind(&now).bind(id).execute(&mut *tx).await?;
@@ -161,7 +162,7 @@ pub async fn rename_option(
     if column(&name).is_none() {
         return Err(error(StatusCode::BAD_REQUEST, "Unknown option column"));
     }
-    let (from, to) = (payload.from.trim(), payload.to.trim());
+    let (from, to) = (payload.from.as_str(), payload.to.trim()); // fromは一覧にある名前のまま使う
     validate(&name, from, to, &payload.options)
         .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
 
@@ -258,11 +259,29 @@ mod tests {
         assert_eq!(rename(&pool, 1, "categories", "A", "X", fresh, vec![json!({"label": "A"}), json!({"label": "Y"})]).await.unwrap(), 1);
     }
 
+    #[tokio::test]
+    async fn keeps_data_of_another_option_that_differs_only_in_spaces() {
+        let pool = pool().await;
+        sqlx::query("INSERT INTO schedules (id, user_id, status, lineup) VALUES (3, 1, ' A ', 'A, B')").execute(&pool).await.unwrap();
+        let select = "SELECT group_concat(status, '|') FROM (SELECT status FROM schedules WHERE user_id = 1 ORDER BY id)";
+        let options = |names: &[&str]| names.iter().map(|n| json!({ "label": n })).collect::<Vec<_>>();
+        // 「A」の変更は「 A 」を使うデータに及ばない
+        let updated = rename(&pool, 1, "statuses", "A", "Z", options(&["Z", " A "]), options(&["A", " A "])).await.unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(sqlx::query_scalar::<_, String>(select).fetch_one(&pool).await.unwrap(), "Z| A ");
+        // 「 A 」も変更でき、空白の無い名前に直せる
+        let updated = rename(&pool, 1, "statuses", " A ", "A", options(&["Z", "A"]), options(&["Z", " A "])).await.unwrap();
+        assert_eq!(updated, 1);
+        assert_eq!(sqlx::query_scalar::<_, String>(select).fetch_one(&pool).await.unwrap(), "Z|A");
+        // 出演者のカンマ区切りの「A」は、完全に一致する「A」を指す
+        assert_eq!(rename_in_list("A, B", " A ", "Z", &["A"]), None);
+    }
+
     #[test]
     fn renames_names_inside_a_list() {
-        assert_eq!(rename_in_list("A, B,C", "B", "Z").as_deref(), Some("A, Z, C"));
-        assert_eq!(rename_in_list("A, B, C", "C", "A").as_deref(), Some("A, B"));
-        assert_eq!(rename_in_list("AB, C", "A", "Z"), None);
+        assert_eq!(rename_in_list("A, B,C", "B", "Z", &[]).as_deref(), Some("A, Z, C"));
+        assert_eq!(rename_in_list("A, B, C", "C", "A", &[]).as_deref(), Some("A, B"));
+        assert_eq!(rename_in_list("AB, C", "A", "Z", &[]), None);
     }
 
     #[test]

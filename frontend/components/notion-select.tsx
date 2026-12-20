@@ -24,6 +24,7 @@ import { confirmCanceledChange } from "../utils/confirm-status-group";
 import {
   getStatusGroup,
   getStatusGroups,
+  isCanceledLabel,
   normalizeStatusOptions,
   STATUS_GROUP_LABELS,
   type StatusKind,
@@ -232,6 +233,20 @@ export function NotionSelect({
   // 通信の結果を待つ間は、同じ一覧を書き換える操作を受け付けない
   const busy = isRenaming || isSaving || checkingLabel !== null;
 
+  // この名前を使うデータの中止の扱いが変わる場合に、影響を確認する。変わらなければtrueを返す
+  const confirmCanceled = async (name: string, toCanceled: boolean): Promise<boolean> => {
+    if (!statusKind || isCanceledLabel(name, options, statusKind) === toCanceled) return true;
+    setIsRenaming(true);
+    const confirmed = await confirmCanceledChange({
+      kind: statusKind,
+      label: name,
+      toCanceled,
+      isOpen: trackOpen(),
+    });
+    setIsRenaming(false);
+    return confirmed;
+  };
+
   // 一覧を保存し、できたかを返す
   const saveOptions = async (updated: SelectOption[]): Promise<boolean> => {
     if (!onOptionsChange) return false;
@@ -336,21 +351,14 @@ export function NotionSelect({
       };
 
       // 一覧に無い名前でも登録済みのデータで使われていることがあるため、中止の扱いが変わる場合は確認する
-      if (statusKind) {
-        const toCanceled = newOption.group === "canceled";
-        if (toCanceled !== (getStatusGroup({ label: newOption.label }, statusKind) === "canceled")) {
-          setIsRenaming(true);
-          const confirmed = await confirmCanceledChange({
-            kind: statusKind,
-            label: newOption.label,
-            toCanceled,
-            isOpen: trackOpen(),
-          });
-          setIsRenaming(false);
-          if (!confirmed) return;
-        }
-      }
+      if (!(await confirmCanceled(newOption.label, newOption.group === "canceled"))) return;
+      const isOpen = trackOpen();
       if (!(await saveOptions(appendOption(options, newOption)))) return; // 最後に追加
+      if (!isOpen()) {
+        // 保存中に別の値を選んだり閉じたりした場合は、その操作を優先する
+        setNewOptionText((text) => (text.trim() === newOption.label ? "" : text));
+        return;
+      }
       onValueChange(newOption.label);
       setNewOptionText("");
       setFormGroup(null);
@@ -404,17 +412,7 @@ export function NotionSelect({
       const toCanceled = updated?.group === "canceled";
       // 変更後の名前が一覧に無くても、登録済みのデータで使われていることがあるため、両方の名前を調べる
       for (const usedLabel of new Set([oldLabel, newLabel])) {
-        const current = options.find((opt) => opt.label === usedLabel) ?? { label: usedLabel };
-        if ((getStatusGroup(current, statusKind) === "canceled") === toCanceled) continue;
-        setIsRenaming(true);
-        const confirmed = await confirmCanceledChange({
-          kind: statusKind,
-          label: usedLabel,
-          toCanceled,
-          isOpen: trackOpen(),
-        });
-        setIsRenaming(false);
-        if (!confirmed) return;
+        if (!(await confirmCanceled(usedLabel, toCanceled))) return;
       }
     }
 
@@ -485,14 +483,22 @@ export function NotionSelect({
     const title = "デフォルト選択肢を復元";
     const names = missingDefaults.map((opt) => `「${opt.label}」`).join("");
     const message = `${names}を追加します。今ある選択肢や並び順は変わりません。`;
-    const restore = () => void saveOptions(missingDefaults.reduce(appendOption, options));
+    const restore = async () => {
+      if (statusKind) {
+        for (const opt of missingDefaults) {
+          const toCanceled = getStatusGroup(opt, statusKind) === "canceled";
+          if (!(await confirmCanceled(opt.label, toCanceled))) return;
+        }
+      }
+      await saveOptions(missingDefaults.reduce(appendOption, options));
+    };
 
     if (Platform.OS === "web") {
-      if (window.confirm(`${title}\n\n${message}`)) restore();
+      if (window.confirm(`${title}\n\n${message}`)) void restore();
     } else {
       Alert.alert(title, message, [
         { text: "キャンセル", style: "cancel" },
-        { text: "復元", onPress: restore },
+        { text: "復元", onPress: () => void restore() },
       ]);
     }
   };

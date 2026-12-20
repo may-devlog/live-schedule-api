@@ -57,10 +57,16 @@ fn usage_sql(column: &str) -> Option<&'static str> {
     })
 }
 
-fn uses(row: &UsageRow, label: &str) -> bool {
+// 登録済みの値が、選択肢labelを指しているか。前後の空白（全角を含む）の違いは無視する
+// ただし、空白だけが違う別の選択肢（others）と完全に一致する値は、そちらを指すとみなす
+pub fn refers_to(value: &str, label: &str, others: &[&str]) -> bool {
+    value == label || (value.trim() == label.trim() && !others.contains(&value))
+}
+
+fn uses(row: &UsageRow, label: &str, others: &[&str]) -> bool {
     let (_, _, value, list) = row;
-    value.as_deref().is_some_and(|v| v.trim() == label)
-        || list.as_deref().is_some_and(|l| l.split(',').any(|v| v.trim() == label))
+    value.as_deref().is_some_and(|v| refers_to(v, label, others))
+        || list.as_deref().is_some_and(|l| l.split(',').any(|v| refers_to(v.trim(), label, others)))
 }
 
 // 一覧APIの閲覧制限と同じ方法で求めた年。制限の対象外ならNone
@@ -73,26 +79,27 @@ fn visible_year(column: &str, row: &UsageRow) -> Option<i32> {
     }
 }
 
-// labelsのどれかが登録済みのデータで使われているか。未対応の列はfalse
+// 一覧から消すlabelsのどれかが、登録済みのデータで使われているか。keptは一覧に残る選択肢
+// どちらも空白を除かずに渡すこと。未対応の列はfalse
 pub async fn any_in_use(
     conn: &mut SqliteConnection,
     user_id: i64,
     column: &str,
     labels: &[&str],
+    kept: &[&str],
 ) -> Result<bool, sqlx::Error> {
     let Some(sql) = usage_sql(column) else {
         return Ok(false);
     };
     let rows: Vec<UsageRow> = sqlx::query_as(sql).bind(user_id).fetch_all(conn).await?;
-    Ok(rows.iter().any(|row| labels.iter().any(|label| uses(row, label))))
+    Ok(rows.iter().any(|row| labels.iter().any(|label| uses(row, label, kept))))
 }
 
 // earliest_visible_yearがNoneの場合は閲覧制限なし（有料プラン・トライアル中）
 fn count_usage(column: &str, rows: &[UsageRow], label: &str, earliest_visible_year: Option<i32>) -> OptionUsage {
-    let label = label.trim();
     let mut usage = OptionUsage { count: 0, hidden: 0 };
     for row in rows {
-        if !uses(row, label) {
+        if !uses(row, label, &[]) {
             continue;
         }
         usage.count += 1;
@@ -171,6 +178,7 @@ mod tests {
         ];
         assert_eq!(count_usage("categories", &rows, "フェス", Some(2025)), OptionUsage { count: 3, hidden: 1 });
         assert_eq!(count_usage("categories", &rows, "フェス", None), OptionUsage { count: 3, hidden: 0 });
+        assert_eq!(count_usage("categories", &rows, " フェス　", None).count, 3);
         assert_eq!(count_usage("categories", &rows, "対バン", Some(2025)), OptionUsage { count: 0, hidden: 0 });
     }
 
@@ -182,6 +190,14 @@ mod tests {
         assert_eq!(count_usage("categories", &rows, "A", Some(2025)), OptionUsage { count: 2, hidden: 0 });
         // 宿泊の一覧は先頭4文字だけで年を判断する
         assert_eq!(count_usage("stay_status", &rows, "A", Some(2025)).hidden, 2);
+    }
+
+    #[test]
+    fn prefers_exact_option_when_only_spaces_differ() {
+        assert!(refers_to("X　", "X", &[]));
+        assert!(refers_to(" X ", " X ", &["X"]));
+        assert!(!refers_to(" X ", "X", &[" X "]));
+        assert!(!refers_to("X", " X ", &["X"]));
     }
 
     #[test]
