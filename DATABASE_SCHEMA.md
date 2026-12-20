@@ -259,6 +259,7 @@ Stripe / Google Play / Apple など、決済プロバイダごとのサブスク
 | current_period_end | TEXT | YES | NULL | 現在の課金期間の終了日時（ISO 8601形式） | |
 | cancel_at_period_end | INTEGER | NO | 0 | 期間終了時に解約予定かどうか（0: 継続, 1: 解約予定） | |
 | is_trial | INTEGER | NO | 0 | 無料トライアル中かどうか（0: いいえ, 1: はい） | 有料期間に移ると0に戻る |
+| provider_event_at | INTEGER | YES | NULL | 最後に反映したStripeイベントの作成時刻（UNIX秒） | Stripeのみ。これより古い通知では上書きしない |
 | created_at | TEXT | YES | NULL | 作成日時 | |
 | updated_at | TEXT | YES | NULL | 更新日時 | |
 
