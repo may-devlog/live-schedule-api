@@ -494,30 +494,56 @@ async fn record_past_trial(
     if known {
         return Ok(());
     }
-    // The trial is always the first purchase, so the first page is enough.
+    // Pages are sorted by modification date, so the trial can be on any of them.
     let path = format!(
         "v2/history/{}?sort=ASCENDING&productId={}",
         transaction.original_transaction_id,
         urlencoding::encode(&config.product_id)
     );
-    let history = apple_get(config, transaction.environment, &path)
-        .await?
-        .ok_or_else(|| upstream_error("missing transaction history"))?;
-    for past in history["signedTransactions"]
-        .as_array()
-        .ok_or_else(|| upstream_error("missing transaction history"))?
-        .iter()
-        .filter_map(|jws| jws.as_str().and_then(payload::<Transaction>))
-        .filter(Transaction::is_trial)
-    {
-        // Another GenBGT account may have used the trial on the same Apple Account.
-        if owner_for_transaction(pool, &past).await? == Some(user_id) {
-            return billing_attempts::mark_trial_used(pool, user_id)
-                .await
-                .map_err(database_error);
+    let mut revision: Option<String> = None;
+    loop {
+        let page_path = match &revision {
+            Some(revision) => format!("{path}&revision={}", urlencoding::encode(revision)),
+            None => path.clone(),
+        };
+        let history = apple_get(config, transaction.environment, &page_path)
+            .await?
+            .ok_or_else(|| upstream_error("missing transaction history"))?;
+        for past in history["signedTransactions"]
+            .as_array()
+            .ok_or_else(|| upstream_error("missing transaction history"))?
+            .iter()
+            .filter_map(|jws| jws.as_str().and_then(payload::<Transaction>))
+            .filter(Transaction::is_trial)
+        {
+            // Another GenBGT account may have used the trial on the same Apple Account.
+            if owner_for_transaction(pool, &past).await? == Some(user_id) {
+                return billing_attempts::mark_trial_used(pool, user_id)
+                    .await
+                    .map_err(database_error);
+            }
+        }
+        revision = next_history_revision(&history, revision.as_deref())?;
+        if revision.is_none() {
+            return Ok(());
         }
     }
-    Ok(())
+}
+
+// Fail instead of saving the subscription when Apple reports more pages but does not
+// say how to get them, because the history is not checked again after that.
+fn next_history_revision(
+    history: &Value,
+    current: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if history["hasMore"].as_bool() != Some(true) {
+        return Ok(None);
+    }
+    history["revision"]
+        .as_str()
+        .filter(|next| Some(*next) != current)
+        .map(|next| Some(next.to_owned()))
+        .ok_or_else(|| upstream_error("missing transaction history revision"))
 }
 
 async fn save_subscription(
@@ -752,6 +778,17 @@ mod tests {
         assert_eq!(claims["allowIntroductoryOffer"], false);
         assert_eq!(claims["transactionId"], "1001");
         assert!(claims.get("exp").is_none());
+    }
+
+    #[test]
+    fn history_is_read_until_the_last_page() {
+        let page = |more, revision| json!({"hasMore": more, "revision": revision});
+        let next = |page: Value, current| next_history_revision(&page, current);
+        assert_eq!(next(page(true, "r1"), None).unwrap().as_deref(), Some("r1"));
+        assert_eq!(next(page(true, "r2"), Some("r1")).unwrap().as_deref(), Some("r2"));
+        assert_eq!(next(page(false, "r2"), Some("r1")).unwrap(), None);
+        assert!(next(page(true, "r1"), Some("r1")).is_err());
+        assert!(next(json!({"hasMore": true}), None).is_err());
     }
 
     #[tokio::test]
