@@ -153,9 +153,12 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
       scroller?.setDragging(false);
       setDrag(null);
       const current = latest.current;
-      // ドラッグ中に一覧が変わっていたら、位置がずれるため並び替えない
+      // ドラッグ中に一覧や行の高さ（画面の幅が変わったときなど）が変わっていたら、位置がずれるため並び替えない
       const unchanged =
-        current.keys.length === s.keys.length && current.keys.every((key, i) => key === s.keys[i]);
+        current.keys.length === s.keys.length &&
+        current.keys.every(
+          (key, i) => key === s.keys[i] && Math.abs((heights.current.get(key) ?? 0) - s.rows[i].height) < 1
+        );
       if (commit && unchanged && !current.disabled && s.to !== s.from) {
         current.onMove(s.keys[s.from], s.keys[s.to]);
       }
