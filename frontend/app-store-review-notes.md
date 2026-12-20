@@ -1,80 +1,77 @@
-# App Store審査メモ（ビルド8の記録）
+# App Store審査メモ（ビルド14用）
 
-ビルド8の再審査に向けた資料です。次回の提出時は、新規登録の状態とアプリ内課金の仕様に合わせて本文と録画を更新してください。
-
-以下をApp Store Connectの「App Reviewに関する情報」>「メモ」に貼り付け、`[SCREEN_RECORDING_URL]`を実際の動画URLに置き換える。
-ユーザー名とパスワードはメモ本文ではなく、同じ画面の「サインイン情報」欄に入力する。
+以下をApp Store Connectの「App Reviewに関する情報」>「メモ」に貼り付けます（上限4,000文字）。
+ユーザー名とパスワードはメモ本文ではなく、同じ画面の「サインイン情報」欄に入力します。
 
 ---
 
-Thank you for reviewing GenBGT. We tested the submitted build on a physical iPad running the latest available iPadOS.
+Thank you for reviewing GenBGT. We tested the submitted build on a physical iPad running the latest iPadOS.
 
-1. Physical-device screen recording
+1. Screen recording
 
-Recording URL: [SCREEN_RECORDING_URL]
+A physical-device recording is attached in the App Review Information section. It shows login, the calendar, viewing and editing a sample schedule, transportation and accommodation, the yearly archive, notification settings, starting the free trial and restoring the purchase, Premium sharing and location masking, and the account-deletion screen. The demo account was returned to the free plan after recording.
 
-The recording starts by launching GenBGT from the iPad Home Screen and demonstrates login, the calendar, viewing and editing a sample live schedule, managing transportation and accommodation information, the yearly archive, notification settings, and the in-app account-deletion screen.
+2. Purpose and value
 
-Account registration is not offered in the iOS app. The iOS app provides login for an existing account and in-app account deletion. There is no public user search, public sharing, user-generated-content feed, purchase flow, checkout link, subscription-management link, or prompt to purchase in the iOS app.
+GenBGT is a personal organizer for people who attend concerts and live events in Japan. It brings schedules, transportation, accommodation, venues, and expenses into one private place.
 
-2. Purpose, target audience, problem, and value
+3. Setup and access
 
-GenBGT is a personal organizer for people who attend concerts and other live events, particularly users who travel to events in Japan. It solves the problem of event schedules, transportation, accommodation, venues, and related expenses being scattered across separate calendars, notes, and booking records. The app lets each user privately manage this information in one place.
+- Please sign in with the demo credentials in the sign-in fields. The app includes a registration screen, but new registrations are paused until the public release.
+- The demo account is verified, on the free plan, and contains a private sample schedule "GenBGT Sample Live" (March 20, 2027).
+- On Home, open it from the calendar or the "NEXT LIVE" card. The detail screen shows date, venue, transportation, accommodation, and expenses.
+- Use the create/edit controls to add or update schedules. Open Archive to review schedules by year.
 
-3. Setup and access instructions
+4. In-app purchase (GenBGT Premium, auto-renewable monthly subscription)
 
-- Launch the app and sign in with the demo credentials supplied in the App Review Information sign-in fields.
-- The demo account is verified and contains a private sample schedule named “GenBGT Sample Live.”
-- On Home, use the calendar or “NEXT LIVE” card to open the sample schedule.
-- The schedule detail screen shows the event date, venue, transportation, accommodation, and expense information.
-- Use the create/edit controls to add or update a schedule.
-- Open Archive to review schedules by year.
-- Open the bell icon or Account menu to review notification settings.
-- To access account deletion, open the Account menu, select “退会,” and follow the confirmation flow. Reviewers may cancel before the final deletion so the supplied demo account remains available throughout review.
+- New in this build: a 1-month free trial (introductory offer). In the Account menu, tap "1か月無料で始める" to start it with StoreKit. The demo account has not used the trial and is configured for sandbox purchases.
+- The menu states the trial length, the price after it, automatic renewal, and how to avoid charges before the purchase sheet opens.
+- The trial is limited to once per GenBGT account across iOS, Android, and web. If it was already used, the button shows "月額 (price) で登録する" and the regular price applies from the start.
+- "購入を復元" (restore purchases) and "Appleの購読を管理する" (manage or cancel) are in the same menu. "プレミアムの機能を見る" lists the Premium features.
+- Premium enables a shareable web URL for the user's own schedules (Account menu > "共有化") and masking of departure/arrival locations ("出発地・到着地マスク設定").
+- In the sandbox, the app may show the price in another currency than the purchase sheet. Both come from App Store Connect.
+- Users who subscribed on our separate website can use the same account. The iOS app does not link to or encourage external purchases.
 
-No sample file is required. The backend API and demo account will remain available throughout the review period.
+5. Sharing
 
-4. External services, tools, and platforms
+Sharing is off by default and available only to Premium users. Before it is enabled, the app shows the public sharing rules and the user must agree to them. Sharing publishes only the user's own schedules as a web page, and we can stop a page that violates the rules. The iOS app does not display other users' content and has no user search or feed.
 
-- GenBGT backend API hosted on Amazon Web Services (AWS): authentication and private user data storage.
-- Expo / React Native / EAS: application framework and build delivery.
-- Expo Notifications and Apple Push Notification service (APNs): optional push notifications.
-- Resend: transactional email such as email verification and password reset.
-- Stripe is used only on the separately operated web service. The submitted iOS app has no payment, purchase, checkout, plan-change, external-payment link, or call to action for paid services.
-- Anthropic Claude is used only by an optional schedule-import feature on the web service. That feature is not available in the submitted iOS build.
+6. Account deletion
 
-5. Regional differences
+Account menu > "退会", then follow the confirmation flow. Please cancel before the final confirmation so the demo account remains available. If it is deleted, please contact us and we will restore it.
 
-The app is distributed in Japan and provides the same iOS features to all users in the supported region. The primary user interface language is Japanese. There are no region-specific feature or content differences within the supported region.
+7. External services
 
-6. Regulated industries and protected third-party material
+- AWS: backend API and private data storage.
+- Apple StoreKit / App Store Server API: subscription purchase and verification.
+- Expo / React Native / EAS: app framework.
+- Expo Notifications and APNs: optional push notifications.
+- Resend: transactional email.
+- Stripe: used only on the separate website.
+- Anthropic Claude: optional import feature on the website only.
 
-GenBGT is a personal schedule and travel-expense organizer. It does not provide medical, financial, legal, gambling, or other regulated services. The submitted app does not bundle or distribute protected third-party media. Event names, venues, transportation, accommodation, and expenses are private records entered by the user for personal organization.
+8. Region and regulated industries
+
+Distributed in Japan with the same features for all users. The primary UI language is Japanese. GenBGT does not provide medical, financial, legal, gambling, or other regulated services, and does not bundle or distribute protected third-party media.
 
 ---
 
 ## iPad実機録画手順
 
-録画前に、TestFlightで最新のビルド6をインストールし、iPadOSを利用可能な最新版へ更新する。
+録画前に、TestFlightで審査に出すビルドをインストールします。審査用アカウントは無料プラン・トライアル未使用の状態にします。
 
-1. iPadのホーム画面を表示する。
-2. コントロールセンターから画面収録を開始し、3秒のカウントダウンを待つ。
-3. GenBGTをタップして起動する。
-4. 審査用アカウントでログインする。
-5. ホーム画面のカレンダーと「NEXT LIVE」を表示する。
-6. 「GenBGT Sample Live」を開き、予定詳細を下までゆっくり表示する。
-7. 編集画面を開き、編集可能であることを示して保存せず戻る。
-8. 交通・宿泊情報を開いて内容を表示する。
-9. アーカイブ画面を開く。
-10. 通知設定を開く。
-11. アカウントメニューから「退会」を開き、最終確認の直前でキャンセルする。
-12. iPadのホーム画面へ戻り、画面収録を停止する。
+1. iPadのホーム画面から画面収録を始め、GenBGTを起動して審査用アカウントでログインします。
+2. カレンダーと「NEXT LIVE」を表示し、「GenBGT Sample Live」の詳細を下まで表示します。
+3. 編集画面を開き、保存せずに戻ります。交通・宿泊情報、アーカイブ、通知設定を順に開きます。
+4. アカウントメニューで無料トライアルの説明を表示し、「1か月無料で始める」から購入します。
+5. トライアル中の表示、「購入を復元」、共有化、「出発地・到着地マスク設定」を表示します。
+6. 「退会」を開き、最終確認の直前でキャンセルして、画面収録を止めます。
 
-目安は2〜4分。パスワード入力部分は録画に映さないか、提出前に確実にマスクする。
+パスワードの入力部分は映さないか、提出前に隠します。録画後は、審査用アカウントを無料プラン・トライアル未使用に戻してから提出します。
 
 ## Appleのアプリ内課金を含むビルドの準備
 
-ビルド8の説明は当時の記録です。次回の審査メモでは購入機能がない旨の説明を差し替え、App Store Connectの販売地域・機能・新規登録の設定に合わせて録画とメモを更新します。 iOSのアカウントメニューからプレミアム会員が共有を有効にしてWebの公開URLを作成できることと、出発地・到着地をマスクできることも記載します。
+提出のたびに、販売地域・機能・新規登録の設定に合わせて録画とメモを更新します。iOSのアカウントメニューからプレミアム会員が共有を有効にしてWebの公開URLを作成できることと、出発地・到着地をマスクできることも記載します。
 
 1. App Store ConnectでGenBGTプレミアムの自動更新サブスクリプションを作成します。日本で月額440円の価格ポイントを確認し、商品ID、ローカライズ、審査用スクリーンショットを登録します。Appleの標準EULAを使用する場合は、ストアの説明欄にも標準EULAへのリンクを掲載します。
 2. サーバー起動時に `APPLE_IAP_PRODUCT_ID`、`APPLE_IAP_ISSUER_ID`、`APPLE_IAP_KEY_ID`、`APPLE_IAP_PRIVATE_KEY_FILE` を指定します。鍵ファイルはサーバー実行ユーザーだけが読み取れる場所に置きます。Bundle IDの既定値は `com.genbgt.app` です。変更する場合は `APPLE_IAP_BUNDLE_ID` を指定します。
