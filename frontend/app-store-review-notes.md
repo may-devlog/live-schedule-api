@@ -9,7 +9,7 @@ Thank you for reviewing GenBGT. We tested the submitted build on a physical iPad
 
 1. Screen recording
 
-A physical-device recording is attached in the App Review Information section. It shows login, the calendar, viewing and editing a sample schedule, transportation and accommodation, the yearly archive, notification settings, starting the free trial and restoring the purchase, Premium sharing and location masking, and the account-deletion screen. The demo account was returned to the free plan after recording.
+A physical-device recording is attached in the App Review Information section. It starts after signing in with the demo account and shows the calendar, viewing and editing a sample schedule, transportation and accommodation, the yearly archive, notification settings, starting the free trial and restoring the purchase, Premium sharing and location masking, and the account-deletion screen. The demo account was returned to the free plan after recording.
 
 2. Purpose and value
 
@@ -60,14 +60,14 @@ Distributed in Japan with the same features for all users. The primary UI langua
 
 録画前に、TestFlightで審査に出すビルドをインストールします。審査用アカウントは無料プラン・トライアル未使用の状態にします。
 
-1. iPadのホーム画面から画面収録を始め、GenBGTを起動して審査用アカウントでログインします。
+1. GenBGTで審査用アカウントにログインしてから、画面収録を始めます。ログイン画面は録画しません。
 2. カレンダーと「NEXT LIVE」を表示し、「GenBGT Sample Live」の詳細を下まで表示します。
 3. 編集画面を開き、保存せずに戻ります。交通・宿泊情報、アーカイブ、通知設定を順に開きます。
 4. アカウントメニューで無料トライアルの説明を表示し、「1か月無料で始める」から購入します。
 5. トライアル中の表示、「購入を復元」、共有化、「出発地・到着地マスク設定」を表示します。
 6. 「退会」を開き、最終確認の直前でキャンセルして、画面収録を止めます。
 
-パスワードの入力部分は映さないか、提出前に隠します。録画後は、審査用アカウントを無料プラン・トライアル未使用に戻してから提出します。
+録画後は、審査用アカウントを無料プラン・トライアル未使用に戻してから提出します。
 
 ## Appleのアプリ内課金を含むビルドの準備
 
