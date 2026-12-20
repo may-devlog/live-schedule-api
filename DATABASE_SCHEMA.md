@@ -259,7 +259,6 @@ Stripe / Google Play / Apple など、決済プロバイダごとのサブスク
 | current_period_end | TEXT | YES | NULL | 現在の課金期間の終了日時（ISO 8601形式） | |
 | cancel_at_period_end | INTEGER | NO | 0 | 期間終了時に解約予定かどうか（0: 継続, 1: 解約予定） | |
 | is_trial | INTEGER | NO | 0 | 無料トライアル中かどうか（0: いいえ, 1: はい） | 有料期間に移ると0に戻る |
-| provider_event_at | INTEGER | YES | NULL | 最後に反映したStripeイベントの作成時刻（UNIX秒） | Stripeのみ。これより古い通知では上書きしない |
 | created_at | TEXT | YES | NULL | 作成日時 | |
 | updated_at | TEXT | YES | NULL | 更新日時 | |
 
@@ -275,7 +274,7 @@ Stripe / Google Play / Apple など、決済プロバイダごとのサブスク
 - `POST /billing/create-portal-session`: 認証中ユーザーのStripe顧客IDに紐づくBilling Portalセッションを作成し、解約・支払い方法変更用のURLを返す。Stripeの顧客が存在しない（一度も決済していない）場合は`no_stripe_customer`エラーで400を返す
 - `POST /billing/webhook`: Stripe Webhookの受信エンドポイント。`Stripe-Signature`ヘッダーをHMAC-SHA256で検証（タイムスタンプが5分以上ずれている場合は拒否）した上で、以下のイベントを処理する
   - `checkout.session.completed`: `client_reference_id`（内部user_id）と Stripeの`customer`/`subscription`をこのテーブルに紐付けて保存し、premiumへ昇格させる
-  - `customer.subscription.created` / `customer.subscription.updated`: `status`・`current_period_end`・`cancel_at_period_end`を反映。`status`が`active`/`trialing`ならpremiumへ昇格、`canceled`/`unpaid`/`incomplete_expired`ならfreeへ降格する（`past_due`等は支払いリトライ中の猶予期間としてplanを変更しない）
+  - `customer.subscription.created` / `customer.subscription.updated`: 通知は順不同で届くため、Stripeから最新の契約を取得し、`status`・`current_period_end`・`cancel_at_period_end`を反映。`status`が`active`/`trialing`ならpremiumへ昇格、`canceled`/`unpaid`/`incomplete_expired`ならfreeへ降格する（`past_due`等は支払いリトライ中の猶予期間としてplanを変更しない）
   - `customer.subscription.deleted`: `status`を`canceled`にし、freeへ降格する
 - Google Play / Appleは1ユーザーが複数プロバイダのサブスクリプションを持ちうる構成を想定した設計だが、連携自体は未実装（将来のAndroid/iOSアプリ化で追加予定）
 
