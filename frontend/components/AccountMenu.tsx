@@ -20,12 +20,6 @@ type AccountMenuProps = {
   onDisplayNameChange: (value: string | null) => void;
 };
 
-// 今日から1か月後。翌月に同じ日がなければ月末にする
-const trialEndFromToday = () => {
-  const now = new Date();
-  const lastDay = new Date(now.getFullYear(), now.getMonth() + 2, 0).getDate();
-  return new Date(now.getFullYear(), now.getMonth() + 1, Math.min(now.getDate(), lastDay));
-};
 const formatDate = (date: Date) => `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
 
 export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, displayName, onDisplayNameChange }: AccountMenuProps) {
@@ -48,7 +42,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const [isPaidEffective, setIsPaidEffective] = useState(false);
   const [trialUsed, setTrialUsed] = useState(false);
   const [trialStartedAt, setTrialStartedAt] = useState<string | null>(null);
-  const [subscriptionTrial, setSubscriptionTrial] = useState<{ ends_at: string | null; canceled: boolean } | null>(null);
+  const [subscriptionTrial, setSubscriptionTrial] = useState<{ provider: string; ends_at: string | null; canceled: boolean } | null>(null);
   const [planLoaded, setPlanLoaded] = useState(false);
   const [subscriptionInProgress, setSubscriptionInProgress] = useState(false);
   const [hasAppleSubscription, setHasAppleSubscription] = useState(false);
@@ -531,7 +525,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const renderPremiumOffer = (price: string | null, onRegister: () => void, busy: boolean, trial: boolean) => (
     <>
       <Text style={styles.trialDescription}>{trial && price
-        ? `最初の1か月は無料です。${formatDate(trialEndFromToday())}以降は月額 ${price} で自動更新されます。それまでに解約すれば料金はかかりません。無料トライアルは、WebとアプリをあわせてGenBGTのアカウントにつき1回までです。`
+        ? `最初の1か月は無料です。無料期間が終わると、月額 ${price} で自動更新されます。${Platform.OS === 'ios' ? '終了の24時間以上前' : '終了前'}に解約すれば料金はかかりません。終了日は、お申し込み後にこの画面で確認できます。無料トライアルは、WebとアプリをあわせてGenBGTのアカウントにつき1回までです。`
         : '1か月ごとに自動更新されます。'}</Text>
       {premiumGuideLink}
       <TouchableOpacity style={styles.upgradeButton} onPress={onRegister} disabled={busy}>
@@ -609,7 +603,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                 <Ionicons name="time-outline" size={16} color={colors.accentDark} />
                 <Text style={styles.planCardText}>{subscriptionTrial.canceled
                   ? `無料トライアルは解約済みです。${subscriptionTrialEndLabel ? `${subscriptionTrialEndLabel}まで` : '期間終了まで'}プレミアム機能を利用でき、料金はかかりません。`
-                  : `無料トライアル中です。${subscriptionTrialEndLabel ? `${subscriptionTrialEndLabel}に` : '期間終了後に'}有料プランへ自動で移行します。継続しない場合は、それまでに解約してください。`}</Text>
+                  : `無料トライアル中です。${subscriptionTrialEndLabel ? `${subscriptionTrialEndLabel}に` : '期間終了後に'}有料プランへ自動で移行します。継続しない場合は、${subscriptionTrial.provider === 'apple' ? '終了の24時間以上前' : 'それまで'}に解約してください。`}</Text>
               </View>
             ) : Platform.OS === 'web' && plan === 'premium' ? (
               <View style={styles.planCard}>

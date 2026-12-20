@@ -102,7 +102,7 @@ GenBGT is a personal schedule and travel-expense organizer. It does not provide 
 
 無料トライアルは、Web・Android・iOSを通してGenBGTのアカウントにつき1回です。次の順に設定します。
 
-1. バックエンドを先に公開し、その後でWebとアプリを更新します。Webのトライアルは設定なしで有効になります。Stripeの設定で、トライアル終了前のお知らせメールを有効にし、Billing Portalで解約できることを確認します。Webhookの対象に `customer.subscription.created`、`customer.subscription.updated`、`customer.subscription.deleted` を含めます。
+1. バックエンドを先に公開し、その後でWebとアプリを更新します。Webのトライアルは設定なしで有効になります。Stripeの設定で、トライアル終了前のお知らせメールを有効にし、「設定」→「Billing」→「カスタマーポータル」の「キャンセル」で、顧客によるキャンセルが有効で、適用タイミングが「請求期間の終了時」になっていることを確認します。「即時」だと、解約した時点でプレミアムが終わり、利用規約の説明と食い違います。Webhookの対象に `customer.subscription.created`、`customer.subscription.updated`、`customer.subscription.deleted` を含めます。
 2. Google Play Consoleで、月額の基本プランに「新規の定期購入者」向けの特典を作り、1か月の無料期間を1つだけ設定します。対応前のAndroidアプリは、特典があっても通常の月額プランだけを案内します。
 3. App Store Connectでお試しオファー（無料、1か月）を作るときは、サーバーに `APPLE_INTRO_OFFER_ENABLED=true` を設定して再起動してから、オファーを有効にします。設定しないと、他の決済方法でトライアルを使った人にもAppleの無料期間が適用されます。
 4. `APPLE_INTRO_OFFER_ENABLED=true` の間、トライアル利用済みの人が対応前のiOSアプリやiOS 15で購入しようとすると、購入を開始できません。対応済みのビルドを公開してから有効にします。
