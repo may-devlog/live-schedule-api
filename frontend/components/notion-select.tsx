@@ -406,7 +406,7 @@ export function NotionSelect({
     }
     const updatedOptions = editOption(options, oldLabel, newLabel, newOptionColor, formGroup ?? undefined);
 
-    // 「キャンセル」の枠に入る、または枠から出る場合は、使用中のデータへの影響を確認する
+    // 「取消」の枠に入る、または枠から出る場合は、使用中のデータへの影響を確認する
     if (statusKind) {
       const updated = updatedOptions.find((opt) => opt.label === newLabel);
       const toCanceled = updated?.group === "canceled";

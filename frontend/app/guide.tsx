@@ -30,7 +30,7 @@ export default function GuideScreen() {
     },
     {
       heading: '2. 交通・宿泊情報を紐づける',
-      body: 'スケジュール詳細から交通（区間・往復・費用）と宿泊（チェックイン・チェックアウト・料金・キャンセル期限）を追加できます。費用は自動集計され、遠征全体の合計金額としてまとめて確認できます。',
+      body: 'スケジュール詳細から交通（区間・往復・費用）と宿泊（チェックイン・チェックアウト・料金・取消料発生日時）を追加できます。費用は自動集計され、遠征全体の合計金額としてまとめて確認できます。',
       images: [
         { source: require('@/assets/images/guide/schedule-traffic-stay.png'), caption: '交通・宿泊情報を紐づけると遠征費合計が自動で計算されます', aspectRatio: 16 / 9 },
       ],
@@ -67,7 +67,7 @@ export default function GuideScreen() {
     },
     {
       heading: '7. 通知を受け取る',
-      body: '宿泊のキャンセル料発生日時や交通の予約開始日時が近づくと、メールまたはアプリのプッシュ通知でお知らせします。設定画面からON・OFFを切り替えられます（プッシュ通知はスマートフォンアプリのみの対応です）。',
+      body: '宿泊の取消料発生日時や交通の予約開始日時が近づくと、メールまたはアプリのプッシュ通知でお知らせします。設定画面からON・OFFを切り替えられます（プッシュ通知はスマートフォンアプリのみの対応です）。',
       images: [
         { source: require('@/assets/images/guide/notification-settings.png'), caption: '通知設定画面', aspectRatio: 16 / 9 },
       ],

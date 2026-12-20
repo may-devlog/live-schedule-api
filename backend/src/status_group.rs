@@ -1,19 +1,19 @@
-// ステータスの選択肢を分ける4つの枠（保留・予約済み・終了・キャンセル）の判定
+// ステータスの選択肢を分ける4つの枠（保留・予約済み・終了・取消）の判定
 // 枠は選択肢のJSONのgroupに保存する。groupが無い選択肢は名前から判断するため、既存データの移行は不要
-// 「キャンセル」の枠の選択肢を使っているライブは一覧から隠し、宿泊は期限の通知を止める
+// 「取消」の枠の選択肢を使っているライブは一覧から隠し、宿泊は期限の通知を止める
 
 use serde_json::Value;
 
 const GROUPS: [&str; 4] = ["pending", "booked", "done", "canceled"];
 const CANCELED_LABEL: &str = "Canceled";
 
-// 枠が保存されていれば、キャンセルの枠かどうかを返す
+// 枠が保存されていれば、取消の枠かどうかを返す
 fn saved_canceled(option: &Value) -> Option<bool> {
     let group = option["group"].as_str().filter(|g| GROUPS.contains(g))?;
     Some(group == "canceled")
 }
 
-// ステータスがキャンセルの枠の選択肢か。options_jsonには持ち主の選択肢の一覧を渡す
+// ステータスが取消の枠の選択肢か。options_jsonには持ち主の選択肢の一覧を渡す
 // 名前の変更と行き違って誤判定しないよう、statusと同じSQLで取得した一覧を使うこと
 pub fn is_canceled(status: &str, options_json: Option<&str>) -> bool {
     let options: Vec<Value> = options_json
@@ -31,7 +31,7 @@ pub fn is_canceled(status: &str, options_json: Option<&str>) -> bool {
     if matched.is_empty() {
         return by_name;
     }
-    // 候補の枠が割れていれば、誤って隠さないようキャンセルとしない。画面（isCanceledLabel）と
+    // 候補の枠が割れていれば、誤って隠さないよう取消としない。画面（isCanceledLabel）と
     // 一覧の並び順が違っても結果が揃うよう、順番に依存しない判定にしている
     matched.into_iter().all(|o| saved_canceled(o).unwrap_or(by_name))
 }
@@ -80,7 +80,7 @@ mod tests {
         // 完全に一致する選択肢に枠が無ければ、別の選択肢の枠ではなく名前で判断する
         let saved = Some(r#"[{"label":" 中止 ","group":"canceled"},{"label":"中止"}]"#);
         assert!(!is_canceled("中止", saved));
-        // 完全に一致するものが無く候補の枠が割れていれば、並び順によらずキャンセルとしない
+        // 完全に一致するものが無く候補の枠が割れていれば、並び順によらず取消としない
         let (a, b) = (json!({"label":" 中止 ","group":"canceled"}), json!({"label":"中止 ","group":"booked"}));
         for list in [json!([a, b]), json!([b, a])] {
             assert!(!is_canceled("中止", Some(&list.to_string())));
