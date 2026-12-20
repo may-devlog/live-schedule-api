@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   Modal,
   StyleSheet,
-  ScrollView,
   TextInput,
   Alert,
   ActivityIndicator,
@@ -15,6 +14,7 @@ import type { SelectOption } from "../types/select-option";
 import { appendOption, editOption, getDefaultColorForLabel, moveOption, sortByOrder } from "../types/select-option";
 import { NotionTag } from "./notion-tag";
 import { ColorPicker } from "./color-picker";
+import { ReorderList, ReorderScrollView } from "./reorderable-list";
 import { saveSelectOptions, loadSelectOptionsSortOrder, saveSelectOptionsSortOrder } from "../utils/select-options-storage";
 import { sortByKanaOrder } from "../utils/kana-reading";
 import { confirmDeleteOption } from "../utils/confirm-delete-option";
@@ -42,6 +42,8 @@ function splitValues(value: string | null): string[] {
 function joinValues(values: string[]): string | null {
   return values.join(", ") || null;
 }
+
+const optionKey = (option: SelectOption) => option.label;
 
 export function NotionMultiSelect({
   label,
@@ -346,22 +348,13 @@ export function NotionMultiSelect({
     }
   };
 
-  // 並び替えボタンのハンドラー
-  const handleMoveUp = (index: number) => {
-    const option = displayedOptions[index];
-    if (!option || !onOptionsChange || busy) return;
-    const updatedOptions = moveOption(tempOptions, option.label, -1);
+  // ドラッグで並び替えたときのハンドラー
+  const handleMove = (from: string, to: string) => {
+    if (!onOptionsChange || busy) return;
+    const updatedOptions = moveOption(tempOptions, from, to);
     if (!updatedOptions) return;
     setTempOptions(updatedOptions);
-    // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
-  };
-
-  const handleMoveDown = (index: number) => {
-    const option = displayedOptions[index];
-    if (!option || !onOptionsChange || busy) return;
-    const updatedOptions = moveOption(tempOptions, option.label, 1);
-    if (!updatedOptions) return;
-    setTempOptions(updatedOptions);
+    setDisplayedOptions(updatedOptions); // 離した直後に元の並びが見えないよう、同時に反映する
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
   };
 
@@ -603,14 +596,16 @@ export function NotionMultiSelect({
                 <Text style={styles.kanaSortingText}>並び替え中...</Text>
               </View>
             )}
-            <ScrollView style={styles.optionsList}>
-              {displayedOptions.map((option, index) => {
+            <ReorderScrollView style={styles.optionsList}>
+              <ReorderList
+                items={displayedOptions}
+                keyOf={optionKey}
+                disabled={busy}
+                onMove={handleMove}
+                renderItem={(option, handle) => {
                 const isSelected = selectedValues.includes(option.label);
                 return (
-                  <View
-                    key={option.label}
-                    style={styles.optionRow}
-                  >
+                  <View style={styles.optionRow}>
                     <TouchableOpacity
                       style={[
                         styles.optionItem,
@@ -628,28 +623,10 @@ export function NotionMultiSelect({
                     </TouchableOpacity>
                     {onOptionsChange && (
                       <View style={styles.optionActions}>
-                        {optionType && !isKanaOrder && (
-                          <View style={styles.sortButtons}>
-                            <TouchableOpacity
-                              style={[styles.sortButton, index === 0 && styles.sortButtonDisabled]}
-                              onPress={() => handleMoveUp(index)}
-                              disabled={index === 0}
-                            >
-                              <Text style={styles.sortButtonText}>↑</Text>
-                            </TouchableOpacity>
-                            <TouchableOpacity
-                              style={[styles.sortButton, index === displayedOptions.length - 1 && styles.sortButtonDisabled]}
-                              onPress={() => handleMoveDown(index)}
-                              disabled={index === displayedOptions.length - 1}
-                            >
-                              <Text style={styles.sortButtonText}>↓</Text>
-                            </TouchableOpacity>
-                          </View>
-                        )}
+                        {optionType && !isKanaOrder && handle}
                         <TouchableOpacity
                           style={styles.editButton}
                           onPress={() => {
-                            console.log("Edit button pressed for:", option.label);
                             handleEditOption(option);
                           }}
                         >
@@ -668,8 +645,9 @@ export function NotionMultiSelect({
                     )}
                   </View>
                 );
-              })}
-            </ScrollView>
+                }}
+              />
+            </ReorderScrollView>
 
             <View style={styles.buttonRow}>
               <TouchableOpacity
@@ -817,6 +795,7 @@ const styles = StyleSheet.create({
   },
   optionActions: {
     flexDirection: "row",
+    alignItems: "center",
     marginLeft: 8,
   },
   editButton: {
@@ -960,24 +939,6 @@ const styles = StyleSheet.create({
     color: "#ffffff",
     fontSize: 12,
     fontWeight: "500",
-  },
-  sortButtons: {
-    flexDirection: "row",
-    marginRight: 4,
-  },
-  sortButton: {
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-    marginRight: 2,
-    backgroundColor: "#f7f6f3",
-    borderRadius: 3,
-  },
-  sortButtonDisabled: {
-    opacity: 0.3,
-  },
-  sortButtonText: {
-    fontSize: 12,
-    color: "#37352f",
   },
 });
 

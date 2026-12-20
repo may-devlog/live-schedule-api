@@ -1,0 +1,381 @@
+// つまみ（≡）をドラッグして並び替える一覧。ReorderScrollViewの中にReorderListを置いて使う
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  PanResponder,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  View,
+  type LayoutChangeEvent,
+  type ScrollViewProps,
+  type ViewProps,
+} from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+
+const EDGE_SIZE = 48; // 一覧の端からこの範囲に入ると、自動でスクロールする
+const MAX_SCROLL_SPEED = 0.8; // 自動スクロールの最高速度（px/ミリ秒）
+const MIN_SCROLL_DISTANCE = 6; // 端の項目をつまんだだけでスクロールしないための、最小の移動量
+
+type Scroller = {
+  getOffset: () => number;
+  getHeight: () => number;
+  scrollBy: (delta: number) => void;
+  measureTop: (callback: (top: number) => void) => void;
+  setDragging: (dragging: boolean) => void;
+};
+
+const ScrollerContext = createContext<Scroller | null>(null);
+
+export function ReorderScrollView({ children, ...props }: ScrollViewProps) {
+  const scrollRef = useRef<ScrollView>(null);
+  const metrics = useRef({ offset: 0, height: 0, contentHeight: 0, dragging: false });
+  const [dragging, setDragging] = useState(false);
+
+  const scroller = useMemo<Scroller>(
+    () => ({
+      getOffset: () => metrics.current.offset,
+      getHeight: () => metrics.current.height,
+      scrollBy: (delta) => {
+        const { offset, height, contentHeight } = metrics.current;
+        const next = Math.max(0, Math.min(offset + delta, contentHeight - height));
+        if (next === offset) return;
+        metrics.current.offset = next;
+        scrollRef.current?.scrollTo({ y: next, animated: false });
+      },
+      // ScrollViewの型には無いが、ネイティブ・Webとも実体はViewと同じく位置を測れる
+      measureTop: (callback) =>
+        (scrollRef.current as unknown as View | null)?.measureInWindow((_x, y) => callback(y)),
+      setDragging: (value) => {
+        metrics.current.dragging = value;
+        setDragging(value);
+      },
+    }),
+    []
+  );
+
+  return (
+    <ScrollerContext.Provider value={scroller}>
+      <ScrollView
+        {...props}
+        ref={scrollRef}
+        scrollEnabled={!dragging}
+        scrollEventThrottle={16}
+        onLayout={(e) => {
+          metrics.current.height = e.nativeEvent.layout.height;
+        }}
+        onContentSizeChange={(_width, height) => {
+          metrics.current.contentHeight = height;
+        }}
+        onScroll={(e) => {
+          // ドラッグ中は自動スクロールの位置を正とする（遅れて届く古い位置で戻さない）
+          if (!metrics.current.dragging) metrics.current.offset = e.nativeEvent.contentOffset.y;
+        }}
+      >
+        {children}
+      </ScrollView>
+    </ScrollerContext.Provider>
+  );
+}
+
+type ReorderListProps<T> = {
+  items: T[];
+  keyOf: (item: T) => string;
+  disabled?: boolean;
+  onMove: (key: string, targetKey: string) => void; // keyの項目を、targetKeyの項目がある位置へ移す
+  renderItem: (item: T, handle: React.ReactNode) => React.ReactNode;
+};
+
+type DragSession = {
+  keys: string[];
+  from: number;
+  to: number;
+  rows: { y: number; height: number }[];
+  startOffset: number;
+  viewportTop: number | null; // 開始時の、スクロール枠の上端から見た項目の位置
+  dy: number;
+  frame: number;
+  lastTime: number | null;
+};
+
+export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderItem }: ReorderListProps<T>) {
+  const scroller = useContext(ScrollerContext);
+  const layouts = useRef(new Map<string, { y: number; height: number }>());
+  const rowRefs = useRef(new Map<string, View>());
+  const session = useRef<DragSession | null>(null);
+  const [drag, setDrag] = useState<{ from: number; to: number; translate: number; height: number } | null>(null);
+
+  const keys = items.map(keyOf);
+  const latest = useRef({ keys, onMove, disabled });
+  useEffect(() => {
+    latest.current = { keys, onMove, disabled };
+  });
+
+  const update = useCallback(() => {
+    const s = session.current;
+    if (!s || !scroller) return 0;
+    const row = s.rows[s.from];
+    const last = s.rows[s.rows.length - 1];
+    const scrolled = scroller.getOffset() - s.startOffset;
+    // 指が一覧の外に出ても、見えている範囲に留める（見えない位置に落とさない）
+    const dy =
+      s.viewportTop === null
+        ? s.dy
+        : Math.max(
+            -row.height / 2 - s.viewportTop,
+            Math.min(s.dy, scroller.getHeight() - row.height / 2 - s.viewportTop)
+          );
+    // 一覧（ステータスは枠）の外には出さない
+    const top = Math.max(
+      s.rows[0].y,
+      Math.min(row.y + dy + scrolled, last.y + last.height - row.height)
+    );
+    const bottom = top + row.height;
+    const middle = (i: number) => s.rows[i].y + s.rows[i].height / 2;
+    let to = s.from;
+    while (to < s.rows.length - 1 && bottom > middle(to + 1)) to += 1;
+    while (to > 0 && to <= s.from && top < middle(to - 1)) to -= 1;
+    s.to = to;
+    const translate = top - row.y;
+    setDrag((prev) =>
+      prev && prev.from === s.from && prev.to === to && prev.translate === translate
+        ? prev
+        : { from: s.from, to, translate, height: row.height }
+    );
+    return translate - scrolled; // 画面上での移動量
+  }, [scroller]);
+
+  const finish = useCallback(
+    (commit: boolean) => {
+      const s = session.current;
+      if (!s) return;
+      session.current = null;
+      cancelAnimationFrame(s.frame);
+      scroller?.setDragging(false);
+      setDrag(null);
+      const current = latest.current;
+      // ドラッグ中に一覧が変わっていたら、位置がずれるため並び替えない
+      const unchanged =
+        current.keys.length === s.keys.length && current.keys.every((key, i) => key === s.keys[i]);
+      if (commit && unchanged && !current.disabled && s.to !== s.from) {
+        current.onMove(s.keys[s.from], s.keys[s.to]);
+      }
+    },
+    [scroller]
+  );
+
+  useEffect(() => () => finish(false), [finish]);
+
+  const start = useCallback(
+    (key: string) => {
+      const current = latest.current;
+      const from = current.keys.indexOf(key);
+      const rows = current.keys.map((k) => layouts.current.get(k));
+      if (!scroller || session.current || current.disabled || from === -1) return;
+      if (!rows.every((row) => row !== undefined)) return;
+      const s: DragSession = {
+        keys: current.keys,
+        from,
+        to: from,
+        rows,
+        startOffset: scroller.getOffset(),
+        viewportTop: null,
+        dy: 0,
+        frame: 0,
+        lastTime: null,
+      };
+      session.current = s;
+      scroller.setDragging(true);
+      scroller.measureTop((frameTop) => {
+        rowRefs.current.get(key)?.measureInWindow((_x, rowTop) => {
+          s.viewportTop = rowTop - frameTop;
+        });
+      });
+
+      const tick = (time: number) => {
+        if (session.current !== s) return;
+        const elapsed = Math.min(time - (s.lastTime ?? time), 50);
+        s.lastTime = time;
+        const moved = update();
+        if (s.viewportTop !== null && Math.abs(s.dy) >= MIN_SCROLL_DISTANCE) {
+          const height = scroller.getHeight();
+          const edge = Math.min(EDGE_SIZE, height / 3);
+          const center = s.viewportTop + moved + rows[from].height / 2;
+          // 端に近いほど速くする。動かした向きにだけスクロールする
+          const speed =
+            s.dy < 0 && center < edge
+              ? -Math.min(1, (edge - center) / edge)
+              : s.dy > 0 && center > height - edge
+                ? Math.min(1, (center - height + edge) / edge)
+                : 0;
+          if (speed !== 0) scroller.scrollBy(speed * MAX_SCROLL_SPEED * elapsed);
+        }
+        s.frame = requestAnimationFrame(tick);
+      };
+      s.frame = requestAnimationFrame(tick);
+      update();
+    },
+    [scroller, update]
+  );
+
+  const move = useCallback((dy: number) => {
+    if (session.current) session.current.dy = dy; // 表示は次のフレームで更新する
+  }, []);
+
+  const drop = useCallback(
+    (commit: boolean) => {
+      update();
+      finish(commit);
+    },
+    [update, finish]
+  );
+
+  // 読み上げやキーボードの操作で1つずつ動かす
+  const step = useCallback((key: string, direction: -1 | 1) => {
+    const current = latest.current;
+    const target = current.keys[current.keys.indexOf(key) + direction];
+    if (!session.current && !current.disabled && target !== undefined) current.onMove(key, target);
+  }, []);
+
+  // ドラッグ中は位置だけが変わるため、項目の中身は描き直さない
+  const contents = useMemo(
+    () =>
+      items.map((item) => {
+        const key = keyOf(item);
+        return renderItem(
+          item,
+          <DragHandle id={key} disabled={disabled} onStart={start} onDrag={move} onEnd={drop} onStep={step} />
+        );
+      }),
+    [items, keyOf, renderItem, disabled, start, move, drop, step]
+  );
+
+  return (
+    <View>
+      {keys.map((key, i) => {
+        let translateY = 0;
+        if (drag) {
+          if (i === drag.from) translateY = drag.translate;
+          else if (i > drag.from && i <= drag.to) translateY = -drag.height;
+          else if (i < drag.from && i >= drag.to) translateY = drag.height;
+        }
+        return (
+          <View
+            key={key}
+            ref={(node) => {
+              if (node) rowRefs.current.set(key, node);
+              else rowRefs.current.delete(key);
+            }}
+            collapsable={false}
+            onLayout={(e: LayoutChangeEvent) => {
+              const { y, height } = e.nativeEvent.layout;
+              layouts.current.set(key, { y, height });
+            }}
+            style={[{ transform: [{ translateY }] }, drag?.from === i && styles.dragged]}
+          >
+            {contents[i]}
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+type DragHandleProps = {
+  id: string;
+  disabled: boolean;
+  onStart: (key: string) => void;
+  onDrag: (dy: number) => void;
+  onEnd: (commit: boolean) => void;
+  onStep: (key: string, direction: -1 | 1) => void;
+};
+
+function DragHandle({ id, disabled, onStart, onDrag, onEnd, onStep }: DragHandleProps) {
+  const responder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => !disabled,
+        onPanResponderGrant: () => onStart(id),
+        onPanResponderMove: (_e, gesture) => onDrag(gesture.dy),
+        onPanResponderRelease: (_e, gesture) => {
+          onDrag(gesture.dy);
+          ignoreNextClick();
+          onEnd(true);
+        },
+        onPanResponderTerminate: () => onEnd(false),
+        // スクロールなどに操作を渡さない
+        onPanResponderTerminationRequest: () => false,
+        onShouldBlockNativeResponder: () => true,
+      }),
+    // ドラッグ中に作り直すと移動量が途切れるため、ここに渡す関数は変わらないものにする
+    [id, disabled, onStart, onDrag, onEnd]
+  );
+
+  return (
+    <View
+      {...responder.panHandlers}
+      {...(Platform.OS === "web" && webHandleProps((direction) => onStep(id, direction)))}
+      accessible
+      accessibilityRole="button"
+      accessibilityLabel={`「${id}」を並び替え`}
+      accessibilityState={{ disabled }}
+      accessibilityActions={[
+        { name: "moveUp", label: "上へ移動" },
+        { name: "moveDown", label: "下へ移動" },
+      ]}
+      onAccessibilityAction={(e) => onStep(id, e.nativeEvent.actionName === "moveUp" ? -1 : 1)}
+      hitSlop={{ top: 6, bottom: 6, left: 6 }}
+      style={[styles.handle, Platform.OS === "web" && webHandleStyle, disabled && styles.handleDisabled]}
+    >
+      <Ionicons name="reorder-three-outline" size={22} color="#787774" />
+    </View>
+  );
+}
+
+// Webでは、つまみを押したまま一覧の外で離すと背景のクリックになり、一覧が閉じてしまうため無視する
+function ignoreNextClick() {
+  if (Platform.OS !== "web") return;
+  const ignore = (e: Event) => {
+    e.stopPropagation();
+    e.preventDefault();
+  };
+  window.addEventListener("click", ignore, true);
+  setTimeout(() => window.removeEventListener("click", ignore, true), 0);
+}
+
+// Webだけで使うキーボード操作（↑↓キー）
+function webHandleProps(onStep: (direction: -1 | 1) => void) {
+  return {
+    tabIndex: 0,
+    onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+      e.preventDefault();
+      onStep(e.key === "ArrowUp" ? -1 : 1);
+    },
+  } as ViewProps;
+}
+
+// Webで、つまみに触れたときに画面のスクロールや文字の選択が始まらないようにする
+const webHandleStyle = { touchAction: "none", userSelect: "none", cursor: "grab" } as unknown as ViewProps["style"];
+
+const styles = StyleSheet.create({
+  dragged: {
+    zIndex: 1,
+    elevation: 4,
+    backgroundColor: "#ffffff",
+    borderRadius: 3,
+    shadowColor: "#000000",
+    shadowOpacity: 0.18,
+    shadowRadius: 6,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  handle: {
+    width: 32,
+    height: 32,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 2,
+  },
+  handleDisabled: {
+    opacity: 0.3,
+  },
+});

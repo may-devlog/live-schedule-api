@@ -7,13 +7,13 @@ import {
   Modal,
   TextInput,
   StyleSheet,
-  ScrollView,
   Alert,
   Platform,
   ActivityIndicator,
 } from "react-native";
 import { NotionTag } from "./notion-tag";
 import { ColorPicker } from "./color-picker";
+import { ReorderList, ReorderScrollView } from "./reorderable-list";
 import type { SelectOption, StatusGroup } from "../types/select-option";
 import { appendOption, editOption, findMissingDefaults, moveOption, sortByOrder } from "../types/select-option";
 import { sortByKanaOrder } from "../utils/kana-reading";
@@ -159,6 +159,8 @@ type NotionSelectProps = {
   stayOptionType?: "WEBSITE" | "STATUS"; // Stay用選択肢タイプ（並び替え機能用）
   defaultOptions?: SelectOption[]; // デフォルトの選択肢（復元ボタン用）。optionsの読み込み完了後に渡すこと
 };
+
+const optionKey = (option: SelectOption) => option.label;
 
 export function NotionSelect({
   label,
@@ -533,19 +535,18 @@ export function NotionSelect({
     }
   };
 
-  // 並び替えボタンのハンドラー
-  const handleMoveUp = (option: SelectOption) => {
+  // ドラッグで並び替えたときのハンドラー
+  const handleMove = async (from: string, to: string) => {
     if (!onOptionsChange || busy) return;
-    const updatedOptions = moveOption(options, option.label, -1);
+    const updatedOptions = moveOption(options, from, to);
     if (!updatedOptions) return;
-    void saveOptions(updatedOptions);
-  };
-
-  const handleMoveDown = (option: SelectOption) => {
-    if (!onOptionsChange || busy) return;
-    const updatedOptions = moveOption(options, option.label, 1);
-    if (!updatedOptions) return;
-    void saveOptions(updatedOptions);
+    // 保存を待つ間も、離した位置に表示しておく。保存できなければ元の並びに戻す
+    setDisplayedOptions(updatedOptions);
+    if (!(await saveOptions(updatedOptions))) {
+      setDisplayedOptions((current) =>
+        current === updatedOptions ? sortByOrder(latest.current.options) : current
+      );
+    }
   };
 
   // 保存ボタンのハンドラー
@@ -870,7 +871,7 @@ export function NotionSelect({
               </View>
             )}
             {/* ステータスは枠を見渡せるよう、一覧とフォームをまとめてスクロールさせる */}
-            <ScrollView
+            <ReorderScrollView
               style={statusKind ? styles.statusList : styles.optionsList}
               keyboardShouldPersistTaps={statusKind ? "handled" : undefined}
             >
@@ -885,8 +886,13 @@ export function NotionSelect({
                   {section.group && section.options.length === 0 && (
                     <Text style={styles.groupEmpty}>選択肢がありません</Text>
                   )}
-                  {section.options.map((option, index) => (
-                <View key={index} style={styles.optionRow}>
+                  <ReorderList
+                    items={section.options}
+                    keyOf={optionKey}
+                    disabled={busy}
+                    onMove={handleMove}
+                    renderItem={(option, handle) => (
+                <View style={styles.optionRow}>
                   <TouchableOpacity
                     style={[
                       styles.optionItem,
@@ -909,28 +915,10 @@ export function NotionSelect({
                   </TouchableOpacity>
                   {onOptionsChange && (
                     <View style={styles.optionActions}>
-                      {(optionType || stayOptionType) && !isKanaOrder && (
-                        <View style={styles.sortButtons}>
-                          <TouchableOpacity
-                            style={[styles.sortButton, index === 0 && styles.sortButtonDisabled]}
-                            onPress={() => handleMoveUp(option)}
-                            disabled={index === 0}
-                          >
-                            <Text style={styles.sortButtonText}>↑</Text>
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={[styles.sortButton, index === section.options.length - 1 && styles.sortButtonDisabled]}
-                            onPress={() => handleMoveDown(option)}
-                            disabled={index === section.options.length - 1}
-                          >
-                            <Text style={styles.sortButtonText}>↓</Text>
-                          </TouchableOpacity>
-                        </View>
-                      )}
+                      {(optionType || stayOptionType) && !isKanaOrder && handle}
                       <TouchableOpacity
                         style={styles.editButton}
                         onPress={() => {
-                          console.log("Edit button pressed for index:", index);
                           handleEditOption(option);
                         }}
                       >
@@ -950,11 +938,12 @@ export function NotionSelect({
                     </View>
                   )}
                 </View>
-                  ))}
+                    )}
+                  />
                 </View>
               ))}
               {statusKind && optionForm}
-            </ScrollView>
+            </ReorderScrollView>
 
             {!statusKind && optionForm}
 
@@ -1138,6 +1127,7 @@ const styles = StyleSheet.create({
   },
   optionActions: {
     flexDirection: "row",
+    alignItems: "center",
     marginLeft: 8,
   },
   editButton: {
@@ -1302,24 +1292,6 @@ const styles = StyleSheet.create({
     color: "#ffffff",
     fontSize: 12,
     fontWeight: "500",
-  },
-  sortButtons: {
-    flexDirection: "row",
-    marginRight: 4,
-  },
-  sortButton: {
-    paddingHorizontal: 6,
-    paddingVertical: 4,
-    marginRight: 2,
-    backgroundColor: "#f7f6f3",
-    borderRadius: 3,
-  },
-  sortButtonDisabled: {
-    opacity: 0.3,
-  },
-  sortButtonText: {
-    fontSize: 12,
-    color: "#37352f",
   },
 });
 
