@@ -172,8 +172,8 @@
 | avatar_data_url | TEXT | YES | NULL | プロフィール画像 | 公開 |
 | plan | TEXT | NO | 'free' | プラン種別（'free' または 'premium'） | 非公開 |
 | premium_started_at | TEXT | YES | NULL | プレミアムプラン開始日時（ISO 8601形式） | 非公開 |
-| trial_used | INTEGER | NO | 0 | 無料トライアル利用済みフラグ（0: 未利用, 1: 利用済み。1アカウント1回まで） | 非公開 |
-| trial_started_at | TEXT | YES | NULL | 無料トライアル開始日時（ISO 8601形式）。終了日時は保存せず開始日時+1ヶ月を都度計算 | 非公開 |
+| trial_used | INTEGER | NO | 0 | 無料トライアル利用済みフラグ（0: 未利用, 1: 利用済み。Stripe・Google Play・Appleを通して1アカウント1回まで） | 非公開 |
+| trial_started_at | TEXT | YES | NULL | 旧方式（自動更新なし）の無料トライアル開始日時（ISO 8601形式）。終了日時は保存せず開始日時+1ヶ月を都度計算。新しく書き込むことはない | 非公開 |
 | notify_email_enabled | INTEGER | NO | 1 | 通知（メール）ON/OFF | 非公開 |
 | notify_push_enabled | INTEGER | NO | 1 | 通知（アプリのプッシュ通知）ON/OFF | 非公開 |
 | created_at | TEXT | YES | NULL | 作成日時 | 非公開 |
@@ -193,7 +193,8 @@
 **プラン・トライアル関連カラムについて:**
 
 - `plan`が`'premium'`の場合、または`trial_started_at`から1ヶ月以内（都度計算、`trial_ends_at`のようなカラムは持たない）の場合に、有料プラン相当の機能（`has_paid_access()`）が有効になります
-- `trial_used`は無料トライアルを一度でも開始すると`1`になり、以降は再度開始できません
+- 無料トライアルは各決済サービスの機能で行い、解約しなければ終了時に有料プランへ移行します。状態は`subscriptions`で管理し、`trial_started_at`は旧方式で開始した利用者の期限判定にだけ使います
+- `trial_used`は、どの決済サービスでもトライアル付きの購入を確認した時点で`1`になり、以降はトライアルなしの購入だけを案内します
 - 有料・無料プランで利用できる機能の違いは [README.md](README.md#有料無料プランの機能差異) を参照してください
 
 **プロフィールAPI:**
@@ -211,8 +212,7 @@
 
 **プラン関連API:**
 
-- `GET /auth/plan-status`: プラン種別（`plan`）、有料機能利用可否（`is_paid_effective`）、プレミアム開始日時、トライアル利用状況を取得
-- `POST /auth/start-trial`: 1ヶ月無料トライアルを開始（`trial_started_at`を現在時刻に設定、`trial_used`を`1`に更新）。プレミアムユーザーは`already_premium`、トライアル利用済みの場合は`trial_already_used`エラーで400を返す
+- `GET /auth/plan-status`: プラン種別（`plan`）、有料機能利用可否（`is_paid_effective`）、プレミアム開始日時、トライアル利用状況を取得。決済サービスのトライアル中は`subscription_trial`に`provider`・`ends_at`・`canceled`（解約済みか）を返す
 
 ---
 
@@ -258,6 +258,7 @@ Stripe / Google Play / Apple など、決済プロバイダごとのサブスク
 | status | TEXT | NO | - | サブスクリプション状態 | プロバイダのstatusをほぼそのまま保持（例: `active`, `trialing`, `past_due`, `canceled`） |
 | current_period_end | TEXT | YES | NULL | 現在の課金期間の終了日時（ISO 8601形式） | |
 | cancel_at_period_end | INTEGER | NO | 0 | 期間終了時に解約予定かどうか（0: 継続, 1: 解約予定） | |
+| is_trial | INTEGER | NO | 0 | 無料トライアル中かどうか（0: いいえ, 1: はい） | 有料期間に移ると0に戻る |
 | created_at | TEXT | YES | NULL | 作成日時 | |
 | updated_at | TEXT | YES | NULL | 更新日時 | |
 
@@ -269,7 +270,7 @@ Stripe / Google Play / Apple など、決済プロバイダごとのサブスク
 - UNIQUE(provider, provider_subscription_id)（Webhook処理を冪等にするため、同一プロバイダ内でのサブスクリプションIDの重複を防ぐ）
 
 **Stripe連携について:**
-- `POST /billing/create-checkout-session`: 認証中ユーザー向けにStripe Checkout（`mode=subscription`）のセッションを作成し、決済ページのURLを返す。既にpremiumのユーザーは`already_premium`エラーで400を返す
+- `POST /billing/create-checkout-session`: 認証中ユーザー向けにStripe Checkout（`mode=subscription`）のセッションを作成し、決済ページのURLを返す。`trial_used`が`0`なら1か月の無料トライアルを付ける。既にpremiumのユーザーは`already_premium`エラーで400を返す
 - `POST /billing/create-portal-session`: 認証中ユーザーのStripe顧客IDに紐づくBilling Portalセッションを作成し、解約・支払い方法変更用のURLを返す。Stripeの顧客が存在しない（一度も決済していない）場合は`no_stripe_customer`エラーで400を返す
 - `POST /billing/webhook`: Stripe Webhookの受信エンドポイント。`Stripe-Signature`ヘッダーをHMAC-SHA256で検証（タイムスタンプが5分以上ずれている場合は拒否）した上で、以下のイベントを処理する
   - `checkout.session.completed`: `client_reference_id`（内部user_id）と Stripeの`customer`/`subscription`をこのテーブルに紐付けて保存し、premiumへ昇格させる

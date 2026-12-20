@@ -6,7 +6,7 @@ export type GooglePlayOffer = {
   basePlanId: string;
   offerId: string | null;
   offerToken: string;
-  pricingPhases: { formattedPrice: string; billingPeriod: string; recurrenceMode: number }[];
+  pricingPhases: { formattedPrice: string; priceAmountMicros: number; billingPeriod: string; billingCycleCount: number; recurrenceMode: number }[];
 };
 
 export type GooglePlayPurchase = {
@@ -31,6 +31,22 @@ export const googlePlayBilling = Platform.OS === 'android'
     }>('GenBGTGooglePlayBilling')
   : null;
 
+const isMonthlyPrice = (phase: GooglePlayOffer['pricingPhases'][number]) =>
+  phase.billingPeriod === 'P1M' && phase.recurrenceMode === 1 && phase.priceAmountMicros > 0;
+
+// 通常の月額プランと、「1か月無料 → 同じ月額プラン」の特典を選び出す。
+// 特典は、Google Playがこの利用者を対象と判断した場合だけ一覧に含まれる
+export function selectGooglePlayOffers(offers: GooglePlayOffer[]) {
+  const monthly = offers.filter(({ offerId, pricingPhases }) =>
+    offerId === null && pricingPhases.length === 1 && isMonthlyPrice(pricingPhases[0]));
+  if (monthly.length !== 1) return null;
+  const trials = offers.filter(({ basePlanId, offerId, pricingPhases: [free, paid, ...rest] }) =>
+    basePlanId === monthly[0].basePlanId && offerId !== null && rest.length === 0 &&
+    free.priceAmountMicros === 0 && free.billingPeriod === 'P1M' && free.billingCycleCount === 1 &&
+    paid !== undefined && isMonthlyPrice(paid));
+  return { monthly: monthly[0], trial: trials.length === 1 ? trials[0] : null };
+}
+
 async function billingRequest<T>(path: string, body: object): Promise<T> {
   const response = await authenticatedFetch(getApiUrl(path), {
     method: 'POST',
@@ -45,7 +61,7 @@ async function billingRequest<T>(path: string, body: object): Promise<T> {
 }
 
 export function prepareGooglePlayPurchase() {
-  return billingRequest<{ productId: string; accountId: string; attemptId: string }>('/billing/google-play/prepare', { reserved: true });
+  return billingRequest<{ productId: string; accountId: string; attemptId: string; trialUsed: boolean }>('/billing/google-play/prepare', { reserved: true });
 }
 
 export function startGooglePlayPurchase(attemptId: string) {

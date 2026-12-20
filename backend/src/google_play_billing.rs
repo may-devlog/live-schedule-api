@@ -103,6 +103,8 @@ pub(super) async fn prepare(
         billing_attempts::acquire(&pool, user_id, "google_play", &attempt, None).await?;
     Ok(Json(json!({
         "productId": config.product,
+        // The app must pick the base plan without the trial offer when this is true.
+        "trialUsed": billing_attempts::trial_used(&pool, user_id).await?,
         "accountId": config.account_id(user_id),
         "attemptId": attempt_id,
     })))
@@ -191,6 +193,18 @@ async fn access_token(config: &Config, client: &reqwest::Client) -> Result<Strin
     Ok(response.access_token)
 }
 
+// Returns (a discounted offer was redeemed, the free trial is running now).
+fn trial_state(data: &Value, line: &Value) -> (bool, bool) {
+    let purchased = !matches!(
+        data["subscriptionState"].as_str(),
+        Some("SUBSCRIPTION_STATE_PENDING" | "SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED")
+    );
+    let in_trial = line["offerPhase"]["freeTrial"].is_object();
+    // offerId remains after the trial ends, so a late first sync is still counted.
+    let redeemed = in_trial || line["offerDetails"]["offerId"].is_string();
+    (purchased && redeemed, purchased && in_trial)
+}
+
 async fn verify_and_save(
     pool: &Db,
     user_id: i64,
@@ -271,17 +285,24 @@ async fn verify_and_save(
     let renews = line["autoRenewingPlan"]["autoRenewEnabled"]
         .as_bool()
         .unwrap_or(false);
+    let (trial_redeemed, in_trial) = trial_state(&data, line);
     let mut tx = pool.begin().await.map_err(database_error)?;
+    if trial_redeemed {
+        billing_attempts::mark_trial_used(&mut *tx, user_id)
+            .await
+            .map_err(database_error)?;
+    }
     let result = sqlx::query(
         "INSERT INTO subscriptions (user_id, provider, provider_subscription_id, status,
-             current_period_end, cancel_at_period_end, created_at, updated_at)
-         SELECT id, 'google_play', ?, ?, ?, ?, ?, ? FROM users WHERE id = ?
+             current_period_end, cancel_at_period_end, is_trial, created_at, updated_at)
+         SELECT id, 'google_play', ?, ?, ?, ?, ?, ?, ? FROM users WHERE id = ?
          ON CONFLICT(provider, provider_subscription_id) DO UPDATE SET
              status = excluded.status, current_period_end = excluded.current_period_end,
-             cancel_at_period_end = excluded.cancel_at_period_end, updated_at = excluded.updated_at
+             cancel_at_period_end = excluded.cancel_at_period_end,
+             is_trial = excluded.is_trial, updated_at = excluded.updated_at
          WHERE subscriptions.user_id = excluded.user_id AND subscriptions.updated_at <= excluded.updated_at",
     ).bind(token).bind(status).bind(expiry.map(|time| time.to_rfc3339())).bind(!renews)
-        .bind(&checked_at).bind(&checked_at).bind(user_id).execute(&mut *tx).await.map_err(database_error)?;
+        .bind(in_trial).bind(&checked_at).bind(&checked_at).bind(user_id).execute(&mut *tx).await.map_err(database_error)?;
     if result.rows_affected() > 0 {
         if let Some(attempt) =
             data["externalAccountIdentifiers"]["obfuscatedExternalProfileId"].as_str()
@@ -397,6 +418,21 @@ pub(super) async fn reconcile(pool: Db) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn trial_is_counted_once_purchased_and_after_it_ends() {
+        let state = |state: &str, line: Value| trial_state(&json!({"subscriptionState": state}), &line);
+        let trial = json!({"offerDetails": {"basePlanId": "monthly", "offerId": "trial"}, "offerPhase": {"freeTrial": {}}});
+        let renewed = json!({"offerDetails": {"basePlanId": "monthly", "offerId": "trial"}, "offerPhase": {"basePrice": {}}});
+        let base = json!({"offerDetails": {"basePlanId": "monthly"}, "offerPhase": {"basePrice": {}}});
+        assert_eq!(state("SUBSCRIPTION_STATE_ACTIVE", trial.clone()), (true, true));
+        assert_eq!(state("SUBSCRIPTION_STATE_ACTIVE", renewed), (true, false));
+        assert_eq!(state("SUBSCRIPTION_STATE_ACTIVE", base), (false, false));
+        assert_eq!(state("SUBSCRIPTION_STATE_PENDING", trial.clone()), (false, false));
+        assert_eq!(state("SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED", trial), (false, false));
+    }
+
     #[tokio::test]
     async fn google_play_access_tracks_subscription_status_and_expiry() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

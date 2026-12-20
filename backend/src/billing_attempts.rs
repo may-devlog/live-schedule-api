@@ -192,6 +192,29 @@ pub(super) async fn acquire(
     })
 }
 
+// The free trial is available once per account, across every provider.
+pub(super) async fn trial_used(pool: &Db, user_id: i64) -> Result<bool, ApiError> {
+    sqlx::query_scalar("SELECT trial_used != 0 FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "user_not_found"))
+}
+
+// trial_started_at stays untouched: it only describes the former in-house trial,
+// and setting it would extend access beyond what the provider granted.
+pub(super) async fn mark_trial_used<'e>(
+    executor: impl sqlx::Executor<'e, Database = Sqlite>,
+    user_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE users SET trial_used = 1 WHERE id = ? AND trial_used = 0")
+        .bind(user_id)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn attach_checkout(
     pool: &Db,
     user_id: i64,

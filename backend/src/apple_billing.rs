@@ -110,6 +110,14 @@ struct Transaction {
     original_transaction_id: String,
     app_account_token: Option<String>,
     expires_date: i64,
+    offer_type: Option<i32>,
+}
+
+impl Transaction {
+    // offerType 1 is an introductory offer, which GenBGT uses only for the free trial.
+    fn is_trial(&self) -> bool {
+        self.offer_type == Some(1)
+    }
 }
 
 #[derive(Deserialize)]
@@ -236,16 +244,80 @@ pub(super) struct Purchase {
     environment: Environment,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Prepare {
+    app_transaction_id: Option<String>,
+}
+
+// Set this once the introductory offer exists in App Store Connect.
+fn intro_offer_enabled() -> bool {
+    env::var("APPLE_INTRO_OFFER_ENABLED").as_deref() == Ok("true")
+}
+
+// Apple rejects this token when it has an `exp` claim.
+fn block_intro_offer_claims(
+    issuer_id: &str,
+    bundle_id: &str,
+    product_id: &str,
+    app_transaction_id: &str,
+) -> Value {
+    json!({
+        "iss": issuer_id,
+        "iat": Utc::now().timestamp(),
+        "aud": "introductory-offer-eligibility",
+        "bid": bundle_id,
+        "nonce": billing_attempts::attempt_id(),
+        "productId": product_id,
+        "allowIntroductoryOffer": false,
+        "transactionId": app_transaction_id,
+    })
+}
+
+// Apple decides eligibility per Apple Account, so an account that already used its
+// trial elsewhere needs a signed override that blocks the introductory offer.
+fn block_intro_offer(config: &AppleConfig, app_transaction_id: &str) -> Result<String, ApiError> {
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some(config.key_id.clone());
+    encode(
+        &header,
+        &block_intro_offer_claims(
+            &config.issuer_id,
+            &config.bundle_id,
+            &config.product_id,
+            app_transaction_id,
+        ),
+        &config.key,
+    )
+    .map_err(|err| {
+        eprintln!("[AppleBilling] intro offer signature: {err}");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "apple_signature_failed")
+    })
+}
+
+// App versions without trial support send no body.
 pub(super) async fn prepare(
     user: AuthenticatedUser,
     Extension(pool): Extension<Db>,
+    body: Option<Json<Prepare>>,
 ) -> Result<Json<Value>, ApiError> {
     let config = AppleConfig::get()?;
     let user_id = user.user_id as i64;
+    let trial_used = billing_attempts::trial_used(&pool, user_id).await?;
+    let intro_offer_jws = if trial_used && intro_offer_enabled() {
+        let id = body
+            .and_then(|Json(body)| body.app_transaction_id)
+            .filter(|id| valid_id(id))
+            .ok_or_else(|| error(StatusCode::CONFLICT, "apple_trial_check_unavailable"))?;
+        Some(block_intro_offer(config, &id)?)
+    } else {
+        None
+    };
     let token = billing_attempts::attempt_id();
     let token = billing_attempts::acquire(&pool, user_id, "apple", &token, None).await?;
     Ok(Json(
-        json!({"productId": config.product_id, "appAccountToken": token, "launchId": billing_attempts::attempt_id()}),
+        json!({"productId": config.product_id, "appAccountToken": token, "launchId": billing_attempts::attempt_id(),
+            "trialUsed": trial_used, "introOfferJws": intro_offer_jws}),
     ))
 }
 
@@ -373,18 +445,24 @@ async fn save_subscription(
     let updated_at = subscription
         .requested_at
         .to_rfc3339_opts(SecondsFormat::Nanos, true);
+    if transaction.is_trial() {
+        billing_attempts::mark_trial_used(pool, user_id)
+            .await
+            .map_err(database_error)?;
+    }
     // Insert only while the owner is present, including when deletion races the Apple API request.
     let result = sqlx::query(
         "INSERT INTO subscriptions (user_id, provider, provider_subscription_id, status,
-            current_period_end, cancel_at_period_end, created_at, updated_at)
-         SELECT user_id, 'apple', ?, ?, ?, ?, ?, ? FROM apple_billing_owners WHERE user_id = ? AND token = lower(?)
+            current_period_end, cancel_at_period_end, is_trial, created_at, updated_at)
+         SELECT user_id, 'apple', ?, ?, ?, ?, ?, ?, ? FROM apple_billing_owners WHERE user_id = ? AND token = lower(?)
          ON CONFLICT(provider, provider_subscription_id) DO UPDATE SET
             status = excluded.status, current_period_end = excluded.current_period_end,
-            cancel_at_period_end = excluded.cancel_at_period_end, updated_at = excluded.updated_at
+            cancel_at_period_end = excluded.cancel_at_period_end,
+            is_trial = excluded.is_trial, updated_at = excluded.updated_at
          WHERE subscriptions.user_id = excluded.user_id AND subscriptions.updated_at <= excluded.updated_at",
     )
     .bind(&key).bind(subscription.status).bind(subscription.expires_at.to_rfc3339())
-    .bind(!subscription.renews).bind(&updated_at).bind(&updated_at).bind(user_id)
+    .bind(!subscription.renews).bind(transaction.is_trial()).bind(&updated_at).bind(&updated_at).bind(user_id)
     .bind(&transaction.app_account_token)
     .execute(pool).await.map_err(database_error)?;
     if result.rows_affected() == 0 {
@@ -578,6 +656,15 @@ mod tests {
     use super::*;
     use chrono::TimeDelta;
 
+    #[test]
+    fn intro_offer_override_blocks_the_offer_and_has_no_expiration() {
+        let claims = block_intro_offer_claims("issuer", "com.genbgt.app", "monthly", "1001");
+        assert_eq!(claims["aud"], "introductory-offer-eligibility");
+        assert_eq!(claims["allowIntroductoryOffer"], false);
+        assert_eq!(claims["transactionId"], "1001");
+        assert!(claims.get("exp").is_none());
+    }
+
     #[tokio::test]
     async fn apple_purchase_sync_preserves_other_entitlements_and_ignores_stale_updates() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -606,6 +693,7 @@ mod tests {
                 original_transaction_id: "1001".into(),
                 app_account_token: Some(token.to_uppercase()),
                 expires_date: 0,
+                offer_type: None,
             },
             status: "active",
             expires_at: now + TimeDelta::days(1),
@@ -641,9 +729,12 @@ mod tests {
             .unwrap()
         };
         assert_eq!(reservation().await.as_deref(), Some(pending.as_str()));
+        assert!(!billing_attempts::trial_used(&pool, 1).await.unwrap());
+        subscription.transaction.offer_type = Some(1);
         subscription.transaction.app_account_token = Some(pending);
         save_subscription(&pool, 1, &subscription).await.unwrap();
         assert_eq!(reservation().await, None);
+        assert!(billing_attempts::trial_used(&pool, 1).await.unwrap());
         assert_eq!(plan().await, "premium");
 
         subscription.status = "revoked";

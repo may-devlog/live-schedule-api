@@ -9,7 +9,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useTheme, type SchemeKey, type ThemeColors } from '../contexts/ThemeContext';
 import { authenticatedFetch, getApiUrl } from '../utils/api';
 import { ApplePurchaseNeedsSupport, appleBilling, appleSubscriptionManagementUrl, cancelApplePurchase, markApplePurchasePending, prepareApplePurchase, startApplePurchase, syncApplePurchase, type ApplePrice } from '../utils/appleBilling';
-import { cancelGooglePlayPurchase, googlePlayBilling, startGooglePlayPurchase, googlePlaySubscriptionsUrl, prepareGooglePlayPurchase, syncGooglePlayPurchase, type GooglePlayOffer } from '../utils/googlePlayBilling';
+import { cancelGooglePlayPurchase, googlePlayBilling, startGooglePlayPurchase, googlePlaySubscriptionsUrl, prepareGooglePlayPurchase, selectGooglePlayOffers, syncGooglePlayPurchase, type GooglePlayOffer } from '../utils/googlePlayBilling';
 
 type AccountMenuProps = {
   visible: boolean;
@@ -19,6 +19,14 @@ type AccountMenuProps = {
   displayName: string | null;
   onDisplayNameChange: (value: string | null) => void;
 };
+
+// 今日から1か月後。翌月に同じ日がなければ月末にする
+const trialEndFromToday = () => {
+  const now = new Date();
+  const lastDay = new Date(now.getFullYear(), now.getMonth() + 2, 0).getDate();
+  return new Date(now.getFullYear(), now.getMonth() + 1, Math.min(now.getDate(), lastDay));
+};
+const formatDate = (date: Date) => `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
 
 export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, displayName, onDisplayNameChange }: AccountMenuProps) {
   const router = useRouter();
@@ -40,7 +48,8 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const [isPaidEffective, setIsPaidEffective] = useState(false);
   const [trialUsed, setTrialUsed] = useState(false);
   const [trialStartedAt, setTrialStartedAt] = useState<string | null>(null);
-  const [trialStarting, setTrialStarting] = useState(false);
+  const [subscriptionTrial, setSubscriptionTrial] = useState<{ ends_at: string | null; canceled: boolean } | null>(null);
+  const [planLoaded, setPlanLoaded] = useState(false);
   const [subscriptionInProgress, setSubscriptionInProgress] = useState(false);
   const [hasAppleSubscription, setHasAppleSubscription] = useState(false);
   const [appleProductId, setAppleProductId] = useState<string | null>(null);
@@ -50,7 +59,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
   const applePurchaseInFlight = useRef(false);
   const [googleProductId, setGoogleProductId] = useState<string | null>(null);
   const [hasGoogleSubscription, setHasGoogleSubscription] = useState(false);
-  const [googleOffer, setGoogleOffer] = useState<GooglePlayOffer | null>(null);
+  const [googleOffer, setGoogleOffer] = useState<{ monthly: GooglePlayOffer; trial: GooglePlayOffer | null } | null>(null);
   const [googleBusy, setGoogleBusy] = useState(false);
   const googlePurchaseInFlight = useRef(false);
   const [googleUnresolvedAttempt, setGoogleUnresolvedAttempt] = useState<string | null>(null);
@@ -78,6 +87,8 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     setIsPaidEffective(Boolean(data.is_paid_effective));
     setTrialUsed(Boolean(data.trial_used));
     setTrialStartedAt(data.trial_started_at ?? null);
+    setSubscriptionTrial(data.subscription_trial ?? null);
+    setPlanLoaded(true);
     setSubscriptionInProgress(Boolean(data.subscription_in_progress));
     setHasAppleSubscription(Boolean(data.has_apple_subscription));
     setAppleProductId(data.apple_product_id ?? null);
@@ -87,13 +98,14 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     setHasStripeSubscription(Boolean(data.has_stripe_subscription));
   }, []);
 
-  // トライアル終了日（開始日+1ヶ月）。バックエンドのhas_paid_access()と同じ「開始日から1ヶ月」ルールを表示用に計算する
+  // 旧方式（自動更新なし）のトライアル終了日（開始日+1ヶ月）。バックエンドのhas_paid_access()と同じ「開始日から1ヶ月」ルールを表示用に計算する
   const trialEndsAtLabel = (() => {
     if (!trialStartedAt) return null;
     const endsAt = new Date(trialStartedAt);
     endsAt.setMonth(endsAt.getMonth() + 1);
-    return `${endsAt.getFullYear()}年${endsAt.getMonth() + 1}月${endsAt.getDate()}日`;
+    return formatDate(endsAt);
   })();
+  const subscriptionTrialEndLabel = subscriptionTrial?.ends_at ? formatDate(new Date(subscriptionTrial.ends_at)) : null;
 
   useEffect(() => {
     if (visible) {
@@ -148,11 +160,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     let active = true;
     setGoogleOffer(null);
     billing.offers(googleProductId).then(offers => {
-      const monthlyPlans = offers.filter(offer =>
-        offer.offerId === null && offer.pricingPhases.length === 1 &&
-        offer.pricingPhases[0].billingPeriod === 'P1M' &&
-        offer.pricingPhases[0].recurrenceMode === 1);
-      if (active && monthlyPlans.length === 1) setGoogleOffer(monthlyPlans[0]);
+      if (active) setGoogleOffer(selectGooglePlayOffers(offers));
     }).catch(() => {});
     return () => { active = false; };
   }, [visible, googleProductId]);
@@ -225,12 +233,15 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         showAlert('Google Playの購入情報を確認しました');
       } else if (googleOffer && email) {
         googlePurchaseInFlight.current = true;
-        const { productId, accountId, attemptId } = await prepareGooglePlayPurchase();
+        const { productId, accountId, attemptId, trialUsed: serverTrialUsed } = await prepareGooglePlayPurchase();
         try {
+          // 表示後に別の決済方法でトライアルを使った場合、案内と違う条件で購入画面を開かない
+          if (googleOffer.trial && serverTrialUsed !== trialUsed) throw new Error('無料トライアルの利用状況が変わりました。表示内容を確認して、もう一度お試しください。');
+          const offer = serverTrialUsed ? googleOffer.monthly : googleOffer.trial ?? googleOffer.monthly;
           await googlePlayBilling.rememberUnlaunchedPurchase(email, attemptId);
           await startGooglePlayPurchase(attemptId);
           googlePurchaseAttempt.current = attemptId;
-          await googlePlayBilling.purchase(productId, googleOffer.offerToken, accountId, attemptId, email);
+          await googlePlayBilling.purchase(productId, offer.offerToken, accountId, attemptId, email);
         } catch (error) {
           // No billing UI was opened when start or the native launch rejects.
           await cancelGooglePlayPurchase(attemptId)
@@ -270,9 +281,13 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
           throw first.status === 'rejected' ? first.reason : new Error('購入情報を復元できませんでした。');
         }
       } else {
-        const { productId, appAccountToken, launchId } = await prepareApplePurchase();
+        const { productId, appAccountToken, launchId, trialUsed: serverTrialUsed, introOfferJws } = await prepareApplePurchase();
+        if (applePrice?.trialAvailable && serverTrialUsed !== trialUsed) {
+          await fetchPlanStatus();
+          throw new Error('無料トライアルの利用状況が変わりました。表示内容を確認して、もう一度お試しください。');
+        }
         await startApplePurchase(appAccountToken, launchId);
-        const purchase = await appleBilling.purchase(productId, appAccountToken);
+        const purchase = await appleBilling.purchase(productId, appAccountToken, introOfferJws);
         if (purchase.state === 'cancelled' || purchase.state === 'not_started') {
           await cancelApplePurchase(appAccountToken);
           if (purchase.state === 'not_started') showAlert('購入を開始できませんでした。時間をおいてお試しください。');
@@ -303,34 +318,6 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
 
   const openAppleSubscriptions = () => {
     Linking.openURL(appleSubscriptionManagementUrl).catch(() => showAlert('Appleの購読管理を開けませんでした'));
-  };
-
-  const startTrial = async () => {
-    try {
-      setTrialStarting(true);
-      const response = await authenticatedFetch(getApiUrl('/auth/start-trial'), { method: 'POST' });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error === 'trial_already_used' ? 'お試し期間は既にご利用済みです' : '無料トライアルの開始に失敗しました');
-      await fetchPlanStatus();
-      showAlert('無料トライアルを開始しました', '1ヶ月間、プレミアム機能をお使いいただけます。');
-    } catch (error: any) {
-      showAlert('エラー', error.message);
-    } finally {
-      setTrialStarting(false);
-    }
-  };
-
-  // トライアルは1アカウント1回しか使えないため、誤タップで消費しないよう確認を挟む
-  const confirmStartTrial = () => {
-    const message = '1ヶ月無料トライアルを開始しますか？トライアルは1アカウントにつき1回のみ利用できます。';
-    if (Platform.OS === 'web' && typeof window !== 'undefined') {
-      if (window.confirm(message)) startTrial();
-    } else {
-      Alert.alert('無料トライアルを開始しますか？', 'トライアルは1アカウントにつき1回のみ利用できます。', [
-        { text: 'キャンセル', style: 'cancel' },
-        { text: '開始する', onPress: startTrial },
-      ]);
-    }
   };
 
   // Stripe CheckoutやBilling PortalのURLを開く。Webは同一タブで遷移し、
@@ -544,12 +531,14 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
     </TouchableOpacity>
   );
 
-  const renderPremiumOffer = (price: string | null, onRegister: () => void, busy: boolean) => (
+  const renderPremiumOffer = (price: string | null, onRegister: () => void, busy: boolean, trial: boolean) => (
     <>
-      <Text style={styles.trialDescription}>1か月ごとに自動更新されます。</Text>
+      <Text style={styles.trialDescription}>{trial && price
+        ? `最初の1か月は無料です。${formatDate(trialEndFromToday())}以降は月額 ${price} で自動更新されます。それまでに解約すれば料金はかかりません。無料トライアルは、WebとアプリをあわせてGenBGTのアカウントにつき1回までです。`
+        : '1か月ごとに自動更新されます。'}</Text>
       {premiumGuideLink}
       <TouchableOpacity style={styles.upgradeButton} onPress={onRegister} disabled={busy}>
-        {busy ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.upgradeButtonText}>{price ? `月額 ${price} で登録する` : 'Appleで月額料金を確認する'}</Text>}
+        {busy ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.upgradeButtonText}>{price ? (trial ? '1か月無料で始める' : `月額 ${price} で登録する`) : 'Appleで月額料金を確認する'}</Text>}
       </TouchableOpacity>
     </>
   );
@@ -618,46 +607,39 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                 </>
               )}
             </View>
-            {Platform.OS === 'web' && (plan === 'premium' ? (
+            {subscriptionTrial ? (
+              <View style={styles.planCard}>
+                <Ionicons name="time-outline" size={16} color={colors.accentDark} />
+                <Text style={styles.planCardText}>{subscriptionTrial.canceled
+                  ? `無料トライアルは解約済みです。${subscriptionTrialEndLabel ? `${subscriptionTrialEndLabel}まで` : '期間終了まで'}プレミアム機能を利用でき、料金はかかりません。`
+                  : `無料トライアル中です。${subscriptionTrialEndLabel ? `${subscriptionTrialEndLabel}に` : '期間終了後に'}有料プランへ自動で移行します。継続しない場合は、それまでに解約してください。`}</Text>
+              </View>
+            ) : Platform.OS === 'web' && plan === 'premium' ? (
               <View style={styles.planCard}>
                 <Ionicons name="star" size={16} color={colors.accentDark} />
                 <Text style={styles.planCardText}>プレミアムプランをご利用中です</Text>
               </View>
-            ) : isPaidEffective ? (
+            ) : Platform.OS === 'web' && isPaidEffective ? (
               <View style={styles.planCard}>
                 <Ionicons name="time-outline" size={16} color={colors.accentDark} />
-                <Text style={styles.planCardText}>無料トライアル中です（プレミアム機能を利用できます）{trialEndsAtLabel ? `\n${trialEndsAtLabel}まで` : ''}</Text>
+                <Text style={styles.planCardText}>無料トライアル中です（プレミアム機能を利用できます）{trialEndsAtLabel ? `\n${trialEndsAtLabel}まで。終了後は無料プランに戻ります。` : ''}</Text>
               </View>
-            ) : Platform.OS === 'web' && trialUsed ? (
-              <View style={styles.planCard}>
-                <Ionicons name="information-circle-outline" size={16} color={colors.muted} />
-                <Text style={styles.planCardText}>無料トライアルは利用済みです</Text>
-              </View>
-            ) : (
-              <View style={styles.trialCard}>
-                <Text style={styles.trialTitle}>1ヶ月無料トライアル</Text>
-                <Text style={styles.trialDescription}>プレミアム機能を1ヶ月間お試しいただけます。</Text>
-                {premiumGuideLink}
-                <TouchableOpacity style={styles.trialButton} onPress={confirmStartTrial} disabled={trialStarting}>
-                  {trialStarting ? <ActivityIndicator color={colors.accentContrastText} /> : <Text style={styles.trialButtonText}>無料トライアルを始める</Text>}
-                </TouchableOpacity>
-              </View>
-            ))}
+            ) : null}
             {Platform.OS === 'web' && (plan === 'premium' && hasStripeSubscription ? (
               <TouchableOpacity style={styles.manageBillingButton} onPress={openBillingPortal} disabled={portalLoading}>
                 {portalLoading ? <ActivityIndicator color={colors.accentDark} /> : <Text style={styles.manageBillingButtonText}>お支払い方法の確認・解約</Text>}
               </TouchableOpacity>
-            ) : plan === 'premium' || subscriptionInProgress || isPaidEffective || !trialUsed ? null : (
+            ) : !planLoaded || plan === 'premium' || subscriptionInProgress || isPaidEffective ? null : (
               <View style={styles.trialCard}>
                 <Text style={styles.trialTitle}>GenBGT プレミアム</Text>
-                {renderPremiumOffer('¥400', startCheckout, checkoutLoading)}
+                {renderPremiumOffer('¥400', startCheckout, checkoutLoading, !trialUsed)}
               </View>
             ))}
             {googlePlayBilling && googleProductId && (
               <View style={styles.trialCard}>
                 <Text style={styles.trialTitle}>GenBGT プレミアム</Text>
                 {plan !== 'premium' && !subscriptionInProgress && !googleUnresolvedAttempt && (googleOffer
-                  ? renderPremiumOffer(googleOffer.pricingPhases[0].formattedPrice, () => runGooglePurchase(false), googleBusy)
+                  ? renderPremiumOffer(googleOffer.monthly.pricingPhases[0].formattedPrice, () => runGooglePurchase(false), googleBusy, !trialUsed && googleOffer.trial !== null)
                   : <Text style={styles.trialDescription}>Google Playから月額料金を取得できません。</Text>)}
                 <TouchableOpacity style={styles.manageBillingButton} onPress={() => runGooglePurchase(true)} disabled={googleBusy}>
                   <Text style={styles.manageBillingButtonText}>Google Playの購入を復元</Text>
@@ -689,7 +671,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
                   <>
                     {/* 購入前に価格を必ず表示する（App Store Reviewガイドライン3.1.2）。
                         StoreKitのdisplayPriceは利用者のストアフロントの通貨で整形済みのため、通貨で絞り込まずそのまま表示する */}
-                    {renderPremiumOffer(applePrice.displayPrice || null, () => runApplePurchase(false), appleBusy)}
+                    {renderPremiumOffer(applePrice.displayPrice || null, () => runApplePurchase(false), appleBusy, !trialUsed && applePrice.trialAvailable === true)}
                     <View style={styles.appleLegalLinks}>
                       <TouchableOpacity onPress={() => {
                         Linking.openURL('https://www.apple.com/legal/internet-services/itunes/dev/stdeula/')
@@ -747,9 +729,8 @@ const getStyles = (colors: ThemeColors, scheme: SchemeKey) => StyleSheet.create(
   menuGroup: { marginTop: 22, borderWidth: 1, borderColor: colors.border, borderRadius: 14, overflow: 'hidden' }, menuItem: { minHeight: 64, paddingHorizontal: 15, flexDirection: 'row', alignItems: 'center', gap: 12, borderBottomWidth: 1, borderBottomColor: colors.border }, shareMenuItem: { paddingVertical: 10 }, iconBox: { width: 34, height: 34, borderRadius: 9, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center' }, menuLabel: { color: colors.ink, fontSize: 14, fontWeight: '600' }, shareCopy: { flex: 1 }, shareUrlRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 3 }, shareUrl: { color: colors.muted, fontSize: 10, flexShrink: 1 }, travelShareRow: { minHeight: 30, marginTop: 5, flexDirection: 'row', alignItems: 'center' }, travelShareLabel: { color: colors.ink, fontSize: 11, fontWeight: '600' }, travelShareLabelDisabled: { color: colors.muted, opacity: 0.55 }, shareToggles: { alignSelf: 'stretch', justifyContent: 'space-between', alignItems: 'center' }, travelShareSwitch: { transform: [{ scaleX: 0.72 }, { scaleY: 0.72 }] },
   logoutButton: { marginTop: 18, minHeight: 52, borderRadius: 11, backgroundColor: scheme === 'dark' ? 'rgba(220,38,38,0.16)' : '#FEF2F2', flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 9 }, logoutText: { color: scheme === 'dark' ? '#F87171' : '#DC2626', fontWeight: '700' },
   deleteAccountLink: { marginTop: 14, alignItems: 'center', paddingVertical: 6 }, deleteAccountLinkText: { color: colors.muted, fontSize: 12, textDecorationLine: 'underline' },
-  planCard: { marginTop: 18, minHeight: 44, borderRadius: 11, backgroundColor: colors.accentSoft, flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 14 }, planCardText: { color: colors.ink, fontSize: 13, fontWeight: '600', flex: 1 },
+  planCard: { marginTop: 18, minHeight: 44, borderRadius: 11, backgroundColor: colors.accentSoft, flexDirection: 'row', alignItems: 'center', gap: 9, paddingHorizontal: 14, paddingVertical: 12 }, planCardText: { color: colors.ink, fontSize: 13, fontWeight: '600', flex: 1 },
   trialCard: { marginTop: 18, borderRadius: 14, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.accentSoft, padding: 16 }, trialTitle: { color: colors.accentDark, fontSize: 15, fontWeight: '800' }, trialDescription: { color: colors.muted, fontSize: 12, marginTop: 6, lineHeight: 18 },
-  trialButton: { marginTop: 14, minHeight: 44, borderRadius: 10, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center' }, trialButtonText: { color: colors.accentContrastText, fontWeight: '800', fontSize: 13 },
   upgradeButton: { marginTop: 12, minHeight: 48, borderRadius: 10, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 12 }, upgradeButtonText: { color: colors.accentContrastText, fontWeight: '800', fontSize: 13, textAlign: 'center' },
   premiumDetailsLink: { alignSelf: 'flex-start', paddingVertical: 8 },
   appleLegalLinks: { marginTop: 12, gap: 8 },

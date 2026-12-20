@@ -11,6 +11,8 @@ export default function BillingSuccessScreen() {
   const styles = getStyles(colors);
   const [status, setStatus] = useState<'checking' | 'confirmed' | 'pending'>('checking');
 
+  const [isTrial, setIsTrial] = useState(false);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -21,6 +23,7 @@ export default function BillingSuccessScreen() {
         const data = await response.json();
         if (cancelled) return;
         if (response.ok && data.plan === 'premium') {
+          setIsTrial(Boolean(data.subscription_trial));
           setStatus('confirmed');
           return;
         }
@@ -46,19 +49,21 @@ export default function BillingSuccessScreen() {
       {status === 'checking' && (
         <>
           <ActivityIndicator size="large" color={colors.accent} />
-          <Text style={styles.message}>お支払い状況を確認しています…</Text>
+          <Text style={styles.message}>お申し込み状況を確認しています…</Text>
         </>
       )}
       {status === 'confirmed' && (
         <>
           <Text style={styles.successIcon}>✓</Text>
           <Text style={styles.title}>プレミアムプランへようこそ</Text>
-          <Text style={styles.message}>お支払いが完了し、プレミアム機能がご利用いただけるようになりました。</Text>
+          <Text style={styles.message}>{isTrial
+            ? '無料トライアルを開始しました。終了日と解約の手続きは、アカウントメニューで確認できます。解約しない場合は、終了後に有料プランへ自動で移行します。'
+            : 'お支払いが完了し、プレミアム機能がご利用いただけるようになりました。'}</Text>
         </>
       )}
       {status === 'pending' && (
         <>
-          <Text style={styles.title}>お支払いを受け付けました</Text>
+          <Text style={styles.title}>お申し込みを受け付けました</Text>
           <Text style={styles.message}>反映まで少し時間がかかる場合があります。しばらくしてからアカウントメニューでご確認ください。</Text>
         </>
       )}

@@ -10,7 +10,7 @@ export type ApplePurchase = {
   environment: string;
 };
 
-export type ApplePrice = { displayPrice: string; currencyCode: string };
+export type ApplePrice = { displayPrice: string; currencyCode: string; trialAvailable?: boolean };
 
 type PurchaseResult =
   | ({ state: 'purchased' } & ApplePurchase)
@@ -18,7 +18,8 @@ type PurchaseResult =
 
 export const appleBilling = Platform.OS === 'ios' ? requireOptionalNativeModule<{
   displayPrice(productId: string): Promise<ApplePrice | null>;
-  purchase(productId: string, accountToken: string): Promise<PurchaseResult>;
+  appTransactionId(): Promise<string | null>;
+  purchase(productId: string, accountToken: string, introOfferJws: string | null): Promise<PurchaseResult>;
   purchases(restore: boolean): Promise<ApplePurchase[]>;
   finish(transactionId: string): Promise<void>;
   addListener(event: 'transactionUpdated', listener: (purchase: ApplePurchase) => void): { remove(): void };
@@ -39,6 +40,8 @@ async function billingRequest(path: string, body?: object) {
     switch (data.error) {
       case 'already_premium':
         throw new Error('契約中または支払い確認中の購読があります。');
+      case 'apple_trial_check_unavailable':
+        throw new Error('無料トライアルの利用状況を確認できませんでした。iOSを最新にしてお試しいただくか、Webからご登録ください。');
       case 'apple_purchase_start_unavailable':
         throw new Error('購入手続きを開始できませんでした。登録ボタンからもう一度お試しください。');
       case 'apple_purchase_cancel_unconfirmed':
@@ -58,8 +61,10 @@ async function billingRequest(path: string, body?: object) {
   return data;
 }
 
-export async function prepareApplePurchase(): Promise<{ productId: string; appAccountToken: string; launchId: string }> {
-  return billingRequest('/billing/apple/prepare');
+export async function prepareApplePurchase(): Promise<{ productId: string; appAccountToken: string; launchId: string; trialUsed: boolean; introOfferJws: string | null }> {
+  // トライアル利用済みのアカウントでは、Apple側の無料期間を適用しないための署名に使われる
+  const appTransactionId = await appleBilling?.appTransactionId() ?? null;
+  return billingRequest('/billing/apple/prepare', { appTransactionId });
 }
 
 export async function startApplePurchase(appAccountToken: string, newLaunchId: string) {

@@ -97,3 +97,13 @@ GenBGT is a personal schedule and travel-expense organizer. It does not provide 
 2. `hold` の後で、該当のGenBGTアカウントでApple購入を試したすべての端末を利用者に確認します。開いているApple購入画面は購入を確定せずキャンセルし、許可済みの購入操作がすべて終了したことを確認します。別端末にアクセスできないなど、終了を確認できない場合は枠を解除しません。
 3. すべての購入操作の終了を確認した後で、Apple側に承認待ちや請求済みの購入がないことを改めて確認します。両方を確認できた場合に限り、`python3 backend/scripts/review-apple-purchase.py <DBファイル> release <ユーザーID> <レビューID> --confirmed-all-apple-purchase-flows-ended --confirmed-no-pending-or-charge` を実行します。確認中にアプリから承認待ちが報告されたり、購入済みの取引が同期されたりした場合は、このレビューIDでの解除は拒否されます。
 4. 確認できず、利用者がAppleでの再試行を希望する場合は、`python3 backend/scripts/review-apple-purchase.py <DBファイル> resume <ユーザーID> <レビューID>` で確認状態を終了します。Appleの購入枠は保持されるため、Stripeでの購入は引き続きブロックされます。
+
+### 無料トライアルの設定
+
+無料トライアルは、Web・Android・iOSを通してGenBGTのアカウントにつき1回です。次の順に設定します。
+
+1. バックエンドを先に公開し、その後でWebとアプリを更新します。Webのトライアルは設定なしで有効になります。Stripeの設定で、トライアル終了前のお知らせメールを有効にし、Billing Portalで解約できることを確認します。Webhookの対象に `customer.subscription.created`、`customer.subscription.updated`、`customer.subscription.deleted` を含めます。
+2. Google Play Consoleで、月額の基本プランに「新規の定期購入者」向けの特典を作り、1か月の無料期間を1つだけ設定します。対応前のAndroidアプリは、特典があっても通常の月額プランだけを案内します。
+3. App Store Connectでお試しオファー（無料、1か月）を作るときは、サーバーに `APPLE_INTRO_OFFER_ENABLED=true` を設定して再起動してから、オファーを有効にします。設定しないと、他の決済方法でトライアルを使った人にもAppleの無料期間が適用されます。
+4. `APPLE_INTRO_OFFER_ENABLED=true` の間、トライアル利用済みの人が対応前のiOSアプリやiOS 15で購入しようとすると、購入を開始できません。対応済みのビルドを公開してから有効にします。
+5. Sandboxで、未利用のアカウントには無料期間が表示され、利用済みのアカウントには通常の月額だけが表示されることを確認します。
