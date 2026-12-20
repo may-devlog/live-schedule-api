@@ -192,6 +192,29 @@ pub(super) async fn acquire(
     })
 }
 
+// The free trial is available once per account, across every provider.
+pub(super) async fn trial_used(pool: &Db, user_id: i64) -> Result<bool, ApiError> {
+    sqlx::query_scalar("SELECT trial_used != 0 FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(database_error)?
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "user_not_found"))
+}
+
+// trial_started_at stays untouched: it only describes the former in-house trial,
+// and setting it would extend access beyond what the provider granted.
+pub(super) async fn mark_trial_used<'e>(
+    executor: impl sqlx::Executor<'e, Database = Sqlite>,
+    user_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE users SET trial_used = 1 WHERE id = ? AND trial_used = 0")
+        .bind(user_id)
+        .execute(executor)
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn attach_checkout(
     pool: &Db,
     user_id: i64,
@@ -339,6 +362,24 @@ pub(super) async fn cancel_apple(
     .await?;
     tx.commit().await?;
     Ok(retained)
+}
+
+// Release a reservation whose launch was never authorized. Unlike cancel_apple, this keeps
+// one that another device may already have used to open StoreKit.
+pub(super) async fn release_prepared_apple(
+    pool: &Db,
+    user_id: i64,
+    token: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM billing_attempts WHERE user_id = ? AND provider = 'apple'
+             AND attempt_id = ? AND apple_state = 'prepared'",
+    )
+    .bind(user_id)
+    .bind(token)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn finish_checkout(pool: &Db, session_id: &str) -> Result<(), sqlx::Error> {
@@ -531,6 +572,18 @@ mod tests {
         acquire(&pool, 1, "stripe", "after-cancel", None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_apple_prepare_releases_only_an_unlaunched_reservation() {
+        let (_file, pool) = pool().await;
+        let token = acquire(&pool, 1, "apple", "apple", None).await.unwrap();
+        release_prepared_apple(&pool, 1, &token).await.unwrap();
+        let token = acquire(&pool, 1, "apple", "apple-2", None).await.unwrap();
+        assert_eq!(token, "apple-2");
+        start_apple(&pool, 1, &token, "launch").await.unwrap();
+        release_prepared_apple(&pool, 1, &token).await.unwrap();
+        assert!(acquire(&pool, 1, "stripe", "stripe", Some(Utc::now().timestamp() + 90)).await.is_err());
     }
 
     #[tokio::test]

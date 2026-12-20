@@ -37,7 +37,7 @@ public class GenBGTAppleBillingModule: Module {
       self?.storefrontUpdates = nil
     }
 
-    AsyncFunction("displayPrice") { (productId: String) async throws -> [String: String]? in
+    AsyncFunction("displayPrice") { (productId: String) async throws -> [String: Any]? in
       do {
         let products = try await Product.products(for: [productId])
 #if DEBUG
@@ -45,7 +45,11 @@ public class GenBGTAppleBillingModule: Module {
         NSLog("[AppleBilling] StoreKit products for %@: %@", productId, ids.isEmpty ? "(none)" : ids)
 #endif
         guard let product = products.first else { return nil }
-        return ["displayPrice": product.displayPrice, "currencyCode": product.priceFormatStyle.currencyCode]
+        return [
+          "displayPrice": product.displayPrice,
+          "currencyCode": product.priceFormatStyle.currencyCode,
+          "trialAvailable": await Self.offersMonthlyTrial(product)
+        ]
       } catch {
 #if DEBUG
         let storeError = error as NSError
@@ -55,14 +59,23 @@ public class GenBGTAppleBillingModule: Module {
       }
     }
 
-    AsyncFunction("purchase") { (productId: String, accountToken: String) async throws -> [String: String] in
+    // Identifies the Apple Account to GenBGT's server, which signs the trial override.
+    AsyncFunction("appTransactionId") { () async -> String? in
+      guard #available(iOS 16, *),
+            case .verified(let transaction) = try? await AppTransaction.shared else {
+        return nil
+      }
+      return transaction.appTransactionID
+    }
+
+    AsyncFunction("purchase") { (productId: String, accountToken: String, introOfferJws: String?) async throws -> [String: String] in
       guard let token = UUID(uuidString: accountToken),
             let product = try? await Product.products(for: [productId]).first,
             product.type == .autoRenewable else {
         return ["state": "not_started"]
       }
       do {
-        return try await Self.purchase(product, token: token)
+        return try await Self.purchase(product, token: token, introOfferJws: introOfferJws)
       } catch StoreKitError.userCancelled {
         return ["state": "cancelled"]
       }
@@ -99,8 +112,12 @@ public class GenBGTAppleBillingModule: Module {
   }
 
   @MainActor
-  private static func purchase(_ product: Product, token: UUID) async throws -> [String: String] {
-    switch try await product.purchase(options: [.appAccountToken(token)]) {
+  private static func purchase(_ product: Product, token: UUID, introOfferJws: String?) async throws -> [String: String] {
+    var options: Set<Product.PurchaseOption> = [.appAccountToken(token)]
+    if let introOfferJws {
+      options.insert(.introductoryOfferEligibility(compactJWS: introOfferJws))
+    }
+    switch try await product.purchase(options: options) {
     case .success(.verified(let transaction)):
       return details(transaction).merging(["state": "purchased"]) { current, _ in current }
     case .success(.unverified):
@@ -112,6 +129,16 @@ public class GenBGTAppleBillingModule: Module {
     @unknown default:
       throw BillingError.unverified
     }
+  }
+
+  private static func offersMonthlyTrial(_ product: Product) async -> Bool {
+    guard let subscription = product.subscription,
+          let offer = subscription.introductoryOffer,
+          offer.paymentMode == .freeTrial,
+          offer.period.unit == .month, offer.period.value == 1, offer.periodCount == 1 else {
+      return false
+    }
+    return await subscription.isEligibleForIntroOffer
   }
 
   private static func details(_ transaction: Transaction) -> [String: String] {

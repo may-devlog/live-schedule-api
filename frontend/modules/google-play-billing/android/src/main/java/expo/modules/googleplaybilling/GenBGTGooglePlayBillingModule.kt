@@ -54,6 +54,7 @@ class GenBGTGooglePlayBillingModule : Module() {
           "pricingPhases" to offer.pricingPhases.pricingPhaseList.map { phase ->
             mapOf(
               "formattedPrice" to phase.formattedPrice,
+              "priceAmountMicros" to phase.priceAmountMicros.toDouble(),
               "billingPeriod" to phase.billingPeriod,
               "billingCycleCount" to phase.billingCycleCount,
               "recurrenceMode" to phase.recurrenceMode
