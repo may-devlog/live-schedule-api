@@ -3845,6 +3845,25 @@ async fn stripe_api_post(path: &str, params: Vec<(String, String)>) -> Result<se
     Ok(body)
 }
 
+// Stripeから契約の最新の状態を取得する
+async fn fetch_stripe_subscription(id: &str) -> Result<serde_json::Value, String> {
+    let secret_key = get_stripe_secret_key();
+    if secret_key.is_empty() {
+        return Err("STRIPE_SECRET_KEY is not set".to_string());
+    }
+    reqwest::Client::new()
+        .get(format!("https://api.stripe.com/v1/subscriptions/{}", urlencoding::encode(id)))
+        .basic_auth(secret_key, Option::<String>::None)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| format!("Stripe request failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse Stripe response: {}", e))
+}
+
 // StripeへDELETEリクエストを送るヘルパー（Basic認証）。サブスクリプションの即時解約に使用する
 async fn stripe_api_delete(path: &str) -> Result<serde_json::Value, String> {
     let secret_key = get_stripe_secret_key();
@@ -4195,6 +4214,37 @@ async fn handle_checkout_session_completed(pool: &Pool<Sqlite>, session: &serde_
     Ok(())
 }
 
+// イベントの作成時刻は秒単位なので、同じ秒の通知どうしは前後を判定できない。
+// その場合だけ、通知の内容ではなくStripeの最新の状態を反映する
+async fn apply_subscription_update<F, Fut>(
+    pool: &Pool<Sqlite>,
+    subscription: &serde_json::Value,
+    event_at: i64,
+    fetch_latest: F,
+) -> Result<(), String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    // 判定から保存までの間に、別の通知が割り込まないようにする
+    static UPDATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = UPDATES.lock().await;
+    let id = subscription["id"].as_str().unwrap_or_default();
+    let same_second: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE provider = 'stripe'
+             AND provider_subscription_id = ? AND provider_event_at = ? AND status <> 'canceled')"
+    )
+    .bind(id)
+    .bind(event_at)
+    .fetch_one(pool)
+    .await
+    .map_err(|err| err.to_string())?;
+    let latest = if same_second { Some(fetch_latest(id.to_string()).await?) } else { None };
+    handle_subscription_updated(pool, latest.as_ref().unwrap_or(subscription), event_at)
+        .await
+        .map_err(|err| err.to_string())
+}
+
 // customer.subscription.created/updatedを処理: ステータス・期間終了日時を反映し、users.planを同期する。
 // 失敗はStripeに再送してもらえるよう、呼び出し元に返す
 async fn handle_subscription_updated(pool: &Pool<Sqlite>, subscription: &serde_json::Value, event_at: i64) -> Result<(), sqlx::Error> {
@@ -4393,6 +4443,28 @@ mod stripe_trial_tests {
     }
 
     #[tokio::test]
+    async fn events_in_the_same_second_use_the_latest_state_from_stripe() {
+        let unused = |_: String| async { panic!("the event order is known") };
+        // 先に作られたactiveが後から届いても、未払いのままにする
+        let pool = pool().await;
+        apply_subscription_update(&pool, &subscription("unpaid", None), 30, unused).await.unwrap();
+        apply_subscription_update(&pool, &subscription("active", None), 30, |_| async {
+            Ok(subscription("unpaid", None))
+        }).await.unwrap();
+        assert_eq!(state(&pool).await, ("free".into(), true, "unpaid".into(), false, false, true));
+        // 確認できなければ変更せず、Stripeに再送してもらう
+        assert!(apply_subscription_update(&pool, &subscription("active", None), 30, |_| async {
+            Err("unavailable".to_string())
+        }).await.is_err());
+        assert_eq!(state(&pool).await, ("free".into(), true, "unpaid".into(), false, false, true));
+        // 同じ秒に支払いが済んでいれば元に戻る
+        apply_subscription_update(&pool, &subscription("active", None), 30, |_| async {
+            Ok(subscription("active", None))
+        }).await.unwrap();
+        assert_eq!(state(&pool).await, ("premium".into(), true, "active".into(), false, false, true));
+    }
+
+    #[tokio::test]
     async fn ending_an_old_subscription_keeps_a_newer_one() {
         let pool = pool().await;
         handle_subscription_updated(&pool, &subscription("active", None), 1).await.unwrap();
@@ -4478,7 +4550,9 @@ async fn stripe_webhook(
         "customer.subscription.created" | "customer.subscription.updated" => {
             // createdは必ず最初の通知なので、同じ秒に作られたupdatedより古いものとして扱う
             let event_at = event_at - i64::from(event_type == "customer.subscription.created");
-            handle_subscription_updated(&pool, data, event_at).await.map_err(|err| {
+            apply_subscription_update(&pool, data, event_at, |id| async move {
+                fetch_stripe_subscription(&id).await
+            }).await.map_err(|err| {
                 eprintln!("[StripeWebhook] Subscription update: {err}");
                 StatusCode::INTERNAL_SERVER_ERROR
             })?
