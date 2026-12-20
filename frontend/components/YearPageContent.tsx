@@ -24,6 +24,7 @@ import { fetchAreaColors } from "../utils/fetch-area-colors";
 import { fetchWebsiteColors } from "../utils/fetch-website-colors";
 import { formatDateTimeUTC } from "../utils/format-datetime";
 import { YearSelector } from "./YearSelector";
+import { isCanceledSchedule } from "../utils/status-group";
 import { calculateTotalCostWithReturnFlag, type TrafficBySchedule } from "../utils/calculate-total-cost";
 import { fetchTrafficBySchedule } from "../utils/fetch-traffic-by-schedule";
 
@@ -223,7 +224,7 @@ export function YearPageContent({
   const visibleSchedules = useMemo(() => {
     if (archiveType !== "イベント") return schedules;
     if (subGroupingField === "status") return schedules;
-    return schedules.filter((schedule) => schedule.status !== "Canceled");
+    return schedules.filter((schedule) => !isCanceledSchedule(schedule));
   }, [schedules, subGroupingField, archiveType]);
 
   // Areaの色情報を取得

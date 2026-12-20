@@ -1,8 +1,12 @@
 // 選択肢の型定義（色情報付き）
+// ステータスの選択肢を分ける枠。扱いはutils/status-group.tsにまとめている
+export type StatusGroup = "pending" | "booked" | "done" | "canceled";
+
 export type SelectOption = {
   label: string;
   color?: string; // カラーコード（例: "#FF5733"）
   order?: number; // 並び順（カスタム順の場合に使用）
+  group?: StatusGroup; // ステータスの枠（ステータス以外では使わない）
 };
 
 // 選択肢のデフォルト色（Notion風の薄いパステルカラー）
@@ -190,3 +194,55 @@ export function sortByOrder(options: SelectOption[]): SelectOption[] {
   });
 }
 
+// カスタム順の末尾に選択肢を追加し、orderを0からの連番に振り直す
+// （件数をorderに使うと、削除後の欠番やorder未設定の項目があるときに末尾にならないため）
+export function appendOption(
+  options: SelectOption[],
+  newOption: SelectOption
+): SelectOption[] {
+  return [...sortByOrder(options), newOption].map((opt, i) => ({ ...opt, order: i }));
+}
+
+// カスタム順で選択肢を1つ上(-1)または下(1)へ移動し、orderを0からの連番に振り直す
+// 画面の表示順と同じ並びを基準にする。移動できない場合はnullを返す
+export function moveOption(
+  options: SelectOption[],
+  label: string,
+  direction: -1 | 1
+): SelectOption[] | null {
+  const sorted = sortByOrder(options);
+  const from = sorted.findIndex((opt) => opt.label === label);
+  const to = from + direction;
+  if (from === -1 || to < 0 || to >= sorted.length) return null;
+  [sorted[from], sorted[to]] = [sorted[to], sorted[from]];
+  return sorted.map((opt, i) => ({ ...opt, order: i }));
+}
+
+// デフォルトの選択肢のうち、現在の選択肢に同じ名前が無いものを返す
+export function findMissingDefaults(
+  options: SelectOption[],
+  defaultOptions: SelectOption[]
+): SelectOption[] {
+  const labels = new Set(options.map((opt) => opt.label));
+  return defaultOptions.filter((opt) => !labels.has(opt.label));
+}
+
+// 選択肢の名前と色を変更する。変更後の名前の選択肢が既にある場合は、そちらに色を反映して1つにまとめる
+// groupを渡すとステータスの枠も変更する（移動先の枠では末尾になる。まとめる場合は、まとめる先の枠のまま）
+export function editOption(
+  options: SelectOption[],
+  from: string,
+  to: string,
+  color: string,
+  group?: StatusGroup
+): SelectOption[] {
+  const isMerge = from !== to && options.some((opt) => opt.label === to);
+  return options
+    .filter((opt) => !(isMerge && opt.label === from))
+    .map((opt) => {
+      if (opt.label !== (isMerge ? to : from)) return opt;
+      const edited = { ...opt, label: to, color };
+      if (isMerge || !group || group === opt.group) return edited;
+      return { ...edited, group, order: options.length };
+    });
+}

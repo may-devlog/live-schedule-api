@@ -19,9 +19,12 @@ import { NotionRelation } from "../components/notion-relation";
 import type { SelectOption } from "../types/select-option";
 import type { Schedule } from "./HomeScreen";
 import {
+  getDefaultOptions,
   loadSelectOptions,
   saveSelectOptions,
 } from "../utils/select-options-storage";
+import { notifySaveError } from "../utils/option-save-error";
+import { getInitialStatus, getStatusToSave } from "../utils/status-group";
 import { useAuth } from "@/contexts/AuthContext";
 import { AppHeader, PublicFooter } from "../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../contexts/ThemeContext";
@@ -51,6 +54,7 @@ export default function NewScheduleScreen() {
   const [sellers, setSellers] = useState<SelectOption[]>([]);
   const [statuses, setStatuses] = useState<SelectOption[]>([]);
   const [groups, setGroups] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
 
   // 選択肢を読み込む
   useEffect(() => {
@@ -90,7 +94,9 @@ export default function NewScheduleScreen() {
       setTargets(targetsData); // TargetはLineupの選択肢を読み込む（編集不可）
       setSellers(sellersData);
       setStatuses(statusesData);
+      setStatus((current) => current ?? getInitialStatus(statusesData, "live"));
       setGroups(groupsData);
+      setOptionsLoaded(true);
     };
     loadOptions();
   }, []);
@@ -148,65 +154,77 @@ export default function NewScheduleScreen() {
   }, [initialDate, copyFrom]);
 
   // 選択肢の変更を保存
-  const handleCategoriesChange = async (newCategories: SelectOption[]) => {
+  const handleCategoriesChange = async (newCategories: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("CATEGORIES", newCategories);
+      if (!saved) await saveSelectOptions("CATEGORIES", newCategories, categories);
       setCategories(newCategories);
+      return true;
     } catch (error) {
       console.error("Failed to save categories:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
+      return false;
     }
   };
 
-  const handleAreasChange = async (newAreas: SelectOption[]) => {
+  const handleAreasChange = async (newAreas: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("AREAS", newAreas);
+      if (!saved) await saveSelectOptions("AREAS", newAreas, areas);
       setAreas(newAreas);
+      return true;
     } catch (error) {
       console.error("Failed to save areas:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
+      return false;
     }
   };
 
-  const handleLineupOptionsChange = async (newLineupOptions: SelectOption[]) => {
+  const handleLineupOptionsChange = async (newLineupOptions: SelectOption[], saved = false) => {
     // Lineupの選択肢をTARGETSとして保存
     try {
-      await saveSelectOptions("TARGETS", newLineupOptions);
+      if (!saved) await saveSelectOptions("TARGETS", newLineupOptions, lineupOptions);
       setLineupOptions(newLineupOptions);
       setTargets(newLineupOptions); // Targetも同じ選択肢を使用
+      return true;
     } catch (error) {
       console.error("Failed to save lineup options:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
+      return false;
     }
   };
 
-  const handleSellersChange = async (newSellers: SelectOption[]) => {
+  const handleSellersChange = async (newSellers: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("SELLERS", newSellers);
+      if (!saved) await saveSelectOptions("SELLERS", newSellers, sellers);
       setSellers(newSellers);
+      return true;
     } catch (error) {
       console.error("Failed to save sellers:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
+      return false;
     }
   };
 
-  const handleStatusesChange = async (newStatuses: SelectOption[]) => {
+  const handleStatusesChange = async (newStatuses: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("STATUSES", newStatuses);
+      if (!saved) await saveSelectOptions("STATUSES", newStatuses, statuses);
       setStatuses(newStatuses);
+      return true;
     } catch (error) {
       console.error("Failed to save statuses:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
+      return false;
     }
   };
 
-  const handleGroupsChange = async (newGroups: SelectOption[]) => {
+  const handleGroupsChange = async (newGroups: SelectOption[], saved = false) => {
     try {
-      await saveSelectOptions("GROUPS", newGroups);
+      if (!saved) await saveSelectOptions("GROUPS", newGroups, groups);
       setGroups(newGroups);
+      return true;
     } catch (error) {
       console.error("Failed to save groups:", error);
-      Alert.alert("エラー", "選択肢の保存に失敗しました。もう一度お試しください。");
+      notifySaveError(error);
+      return false;
     }
   };
 
@@ -230,7 +248,7 @@ export default function NewScheduleScreen() {
   const [ticketFee, setTicketFee] = useState("");
   const [drinkFee, setDrinkFee] = useState("");
   const [other, setOther] = useState("");
-  const [status, setStatus] = useState<string | null>("Pending");
+  const [status, setStatus] = useState<string | null>(null); // 選択肢の読み込み後に初期値を入れる
   const [relatedScheduleIds, setRelatedScheduleIds] = useState<number[]>([]);
 
   const [submitting, setSubmitting] = useState(false);
@@ -299,6 +317,14 @@ export default function NewScheduleScreen() {
       return;
     }
 
+    const statusToSave = getStatusToSave(status, statuses, "live");
+    if (!statusToSave) {
+      const message = "ステータスを選択してください。";
+      if (Platform.OS === "web") window.alert(message);
+      else Alert.alert("必須項目", message);
+      return;
+    }
+
     const payload = {
       title: title.trim(),
       group: group || null, // 未選択の場合はnull（未入力時はtitleを使用）
@@ -316,7 +342,7 @@ export default function NewScheduleScreen() {
       ticket_fee: ticketFeeNum ?? null,
       drink_fee: drinkFeeNum ?? null,
       other: otherNum,
-      status: status || "Pending",
+      status: statusToSave,
       related_schedule_ids: relatedScheduleIds.length > 0 ? relatedScheduleIds : null,
       is_public: true, // デフォルトは公開
     };
@@ -495,6 +521,7 @@ export default function NewScheduleScreen() {
         options={categories}
         onValueChange={setCategory}
         onOptionsChange={handleCategoriesChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("CATEGORIES") : undefined}
         placeholder="選択してください"
         isCategory={true}
         optionType="CATEGORIES"
@@ -506,6 +533,7 @@ export default function NewScheduleScreen() {
         options={areas}
         onValueChange={setArea}
         onOptionsChange={handleAreasChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("AREAS") : undefined}
         placeholder="選択してください"
         required={true}
         isPrefecture={true}
@@ -527,6 +555,7 @@ export default function NewScheduleScreen() {
         options={lineupOptions}
         onValueChange={setLineup}
         onOptionsChange={handleLineupOptionsChange}
+        onOptionRenamed={(from, to) => setTarget((current) => (current === from ? to : current))}
         placeholder="選択してください"
         sharedOptionsKey="TARGETS"
         optionType="TARGETS"
@@ -546,6 +575,7 @@ export default function NewScheduleScreen() {
         options={sellers}
         onValueChange={setSeller}
         onOptionsChange={handleSellersChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("SELLERS") : undefined}
         placeholder="選択してください"
         optionType="SELLERS"
       />
@@ -581,6 +611,7 @@ export default function NewScheduleScreen() {
         options={statuses}
         onValueChange={setStatus}
         onOptionsChange={handleStatusesChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("STATUSES") : undefined}
         placeholder="選択してください"
         optionType="STATUSES"
       />

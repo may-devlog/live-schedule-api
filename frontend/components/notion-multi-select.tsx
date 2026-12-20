@@ -1,5 +1,5 @@
 // Notion風のマルチセレクトコンポーネント
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   View,
   Text,
@@ -9,27 +9,39 @@ import {
   ScrollView,
   TextInput,
   Alert,
-  Platform,
   ActivityIndicator,
 } from "react-native";
 import type { SelectOption } from "../types/select-option";
-import { getDefaultColorForLabel, sortByOrder } from "../types/select-option";
+import { appendOption, editOption, getDefaultColorForLabel, moveOption, sortByOrder } from "../types/select-option";
 import { NotionTag } from "./notion-tag";
 import { ColorPicker } from "./color-picker";
 import { saveSelectOptions, loadSelectOptionsSortOrder, saveSelectOptionsSortOrder } from "../utils/select-options-storage";
 import { sortByKanaOrder } from "../utils/kana-reading";
+import { confirmDeleteOption } from "../utils/confirm-delete-option";
+import { renameOption } from "../utils/rename-option";
+import { notifySaveError } from "../utils/option-save-error";
 
 type NotionMultiSelectProps = {
   label: string;
   value: string | null; // カンマ区切りの文字列
   options: SelectOption[];
   onValueChange: (value: string | null) => void;
-  onOptionsChange: (options: SelectOption[]) => void;
+  // 保存できたかを返す。savedがtrueのときはサーバーに保存済みなので、画面の一覧にだけ反映する
+  onOptionsChange: (options: SelectOption[], saved?: boolean) => Promise<boolean>;
   placeholder?: string;
   required?: boolean;
   sharedOptionsKey?: string; // 選択肢を共有するキー（例: "TARGETS"）
   optionType?: "TARGETS"; // 選択肢タイプ（並び替え機能用）
+  onOptionRenamed?: (from: string, to: string) => void; // 同じ選択肢を使う他の項目の値を合わせるため
 };
+
+function splitValues(value: string | null): string[] {
+  return (value ?? "").split(",").map((v) => v.trim()).filter((v) => v);
+}
+
+function joinValues(values: string[]): string | null {
+  return values.join(", ") || null;
+}
 
 export function NotionMultiSelect({
   label,
@@ -41,13 +53,14 @@ export function NotionMultiSelect({
   required = false,
   sharedOptionsKey,
   optionType,
+  onOptionRenamed,
 }: NotionMultiSelectProps) {
   const [showModal, setShowModal] = useState(false);
   const [tempOptions, setTempOptions] = useState<SelectOption[]>(options);
   const [newOptionText, setNewOptionText] = useState("");
   const [newOptionColor, setNewOptionColor] = useState(getDefaultColorForLabel(""));
   const [showColorPicker, setShowColorPicker] = useState(false);
-  const [editingOptionIndex, setEditingOptionIndex] = useState<number | null>(null);
+  const [editingLabel, setEditingLabel] = useState<string | null>(null); // 編集中の選択肢
   const [isKanaOrder, setIsKanaOrder] = useState(false); // 五十音順かどうか
   const [displayedOptions, setDisplayedOptions] = useState<SelectOption[]>(options);
   const [isSaving, setIsSaving] = useState(false);
@@ -55,18 +68,48 @@ export function NotionMultiSelect({
   const [isSortingKana, setIsSortingKana] = useState(false);
 
   // 選択された値を配列に変換（選択順を保持）
-  const selectedValues = value
-    ? value.split(",").map((v) => v.trim()).filter((v) => v)
-    : [];
+  const selectedValues = splitValues(value);
+
+  const [isRenaming, setIsRenaming] = useState(false); // 名前の変更を保存中か
+  const [checkingLabel, setCheckingLabel] = useState<string | null>(null); // 使用状況を確認中の選択肢
+  // 使用状況の確認（通信）を待つ間に変わった内容を、削除時に反映するための最新値
+  const latest = useRef({ value, showModal });
+  useEffect(() => {
+    latest.current = { value, showModal };
+  }, [value, showModal]);
+  // 一覧を開くたびに変わる番号。通信中に開き直された一覧に、前の操作の続きを出さないために使う
+  const openCount = useRef(0);
+  const valueAtOpen = useRef<string | null>(null); // 一覧を開いたときの選択。「キャンセル」で戻すために使う
+  // 選択中に削除した名前。枠の外を押して閉じ、削除を取り消すときに選択へ戻す
+  const deletedWhileSelected = useRef(new Set<string>());
+  useEffect(() => {
+    if (showModal) openCount.current += 1;
+  }, [showModal]);
+  // 通信の結果を待つ間は、同じ一覧を書き換える操作を受け付けない
+  const busy = isRenaming || isSaving || checkingLabel !== null;
+
+  // 削除を含む一覧を保存できたとき、削除した名前を選択から外す
+  // 「キャンセル」で戻す選択と、保存中に「キャンセル」を押して戻った選択の両方が対象
+  const dropSavedDeletions = (updated: SelectOption[]) => {
+    const isDeleted = (label: string) =>
+      options.some((opt) => opt.label === label) && !updated.some((opt) => opt.label === label);
+    valueAtOpen.current = joinValues(splitValues(valueAtOpen.current).filter((v) => !isDeleted(v)));
+    const current = splitValues(latest.current.value);
+    if (current.some(isDeleted)) onValueChange(joinValues(current.filter((v) => !isDeleted(v))));
+  };
 
   // 選択されたオプションを取得（選択順を保持）
   const selectedOptions = selectedValues
     .map((label) => tempOptions.find((opt) => opt.label === label))
     .filter((opt): opt is SelectOption => opt !== undefined);
 
+  // 名前の変更だけを保存したとき、まだ決定していない他の編集を残した一覧
+  const unsavedOptions = useRef<SelectOption[] | null>(null);
   useEffect(() => {
-    setTempOptions(options);
-    setDisplayedOptions(options);
+    const next = unsavedOptions.current ?? options;
+    unsavedOptions.current = null;
+    setTempOptions(next);
+    setDisplayedOptions(next);
   }, [options]);
 
   // 並び順の設定を読み込む（optionTypeまたはoptionsが変更されたときに再読み込み）
@@ -123,7 +166,7 @@ export function NotionMultiSelect({
   };
 
   const handleAddOption = () => {
-    if (!newOptionText.trim()) return;
+    if (!newOptionText.trim() || busy) return;
 
     const trimmed = newOptionText.trim();
     // 既に存在する場合は追加しない（重複防止）
@@ -135,10 +178,9 @@ export function NotionMultiSelect({
     const newOption: SelectOption = {
       label: trimmed,
       color: newOptionColor,
-      order: tempOptions.length, // 最後に追加
     };
 
-    const updatedOptions = [...tempOptions, newOption];
+    const updatedOptions = appendOption(tempOptions, newOption); // 最後に追加
     setTempOptions(updatedOptions);
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
     setNewOptionText("");
@@ -150,107 +192,96 @@ export function NotionMultiSelect({
   };
 
   const handleEditOption = (option: SelectOption) => {
-    const index = displayedOptions.findIndex((opt) => opt.label === option.label);
-    if (index === -1) return;
-    
-    setEditingOptionIndex(index);
+    if (busy) return;
+    setEditingLabel(option.label);
     setNewOptionText(option.label);
     setNewOptionColor(option.color || getDefaultColorForLabel(option.label));
     setShowColorPicker(false);
   };
 
-  const handleUpdateOption = () => {
-    if (
-      editingOptionIndex !== null &&
-      newOptionText.trim() &&
-      onOptionsChange
-    ) {
-      const oldLabel = displayedOptions[editingOptionIndex].label;
-      const originalIndex = tempOptions.findIndex((opt) => opt.label === oldLabel);
-      if (originalIndex === -1) return;
-      
-      const updatedOptions = [...tempOptions];
-      
-      // 同じラベルの選択肢が既に存在する場合は、その選択肢を更新（重複防止）
-      const existingIndex = updatedOptions.findIndex(
-        (opt) => opt.label === newOptionText.trim() && opt.label !== oldLabel
-      );
-      
-      if (existingIndex !== -1) {
-        // 既存の選択肢を更新（色のみ変更の場合）
-        updatedOptions[existingIndex] = {
-          ...updatedOptions[existingIndex],
-          color: newOptionColor,
-        };
-        // 元の選択肢を削除
-        updatedOptions.splice(originalIndex, 1);
-      } else {
-        // ラベルが変更された場合
-        updatedOptions[originalIndex] = {
-          label: newOptionText.trim(),
-          color: newOptionColor,
-          order: updatedOptions[originalIndex].order,
-        };
+  const handleUpdateOption = async () => {
+    const newLabel = newOptionText.trim();
+    if (editingLabel === null || !newLabel || busy) return;
+    const oldLabel = editingLabel;
+    if (!tempOptions.some((opt) => opt.label === oldLabel)) {
+      setEditingLabel(null); // 編集中に一覧から無くなった
+      return;
+    }
+    const updatedOptions = editOption(tempOptions, oldLabel, newLabel, newOptionColor);
+
+    // 選択されていた場合は選択も更新（まとめた結果の重複は除く）
+    const renameIn = (current: string | null) =>
+      joinValues([...new Set(splitValues(current).map((v) => (v === oldLabel ? newLabel : v)))]);
+    const renameSelected = () => {
+      if (splitValues(latest.current.value).includes(oldLabel)) {
+        onValueChange(renameIn(latest.current.value));
       }
-      
-      setTempOptions(updatedOptions);
+    };
+
+    if (newLabel === oldLabel || !options.some((opt) => opt.label === oldLabel)) {
+      // 色だけの変更か、まだ保存していない選択肢の変更
       // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
-      
-      // 選択されていた場合は選択も更新
-      if (selectedValues.includes(oldLabel)) {
-        const newSelectedValues = selectedValues.map((v) => 
-          v === oldLabel ? newOptionText.trim() : v
-        );
-        onValueChange(newSelectedValues.join(", "));
-      }
-      
-      setEditingOptionIndex(null);
+      setTempOptions(updatedOptions);
+      renameSelected();
+    } else {
+      // 名前が変わる場合は、登録済みのデータも合わせてその場で変更する
+      // まだ決定していない他の追加や削除は一緒に保存しないよう、保存済みの一覧を元にする
+      const opened = openCount.current;
+      const savedOptions = editOption(options, oldLabel, newLabel, newOptionColor);
+      setIsRenaming(true);
+      const renamed = await renameOption({
+        column: "TARGETS",
+        from: oldLabel,
+        to: newLabel,
+        options: savedOptions,
+        previous: options,
+        isMerge: options.some((opt) => opt.label === newLabel),
+      });
+      setIsRenaming(false);
+      if (!renamed) return;
+
+      // データは変更済みのため、「キャンセル」で一覧だけ元に戻らないよう親にも反映する
+      const isOpen = latest.current.showModal && openCount.current === opened;
+      if (isOpen && tempOptions !== options) unsavedOptions.current = updatedOptions;
+      await onOptionsChange(savedOptions, true);
+      onOptionRenamed?.(oldLabel, newLabel);
+      valueAtOpen.current = renameIn(valueAtOpen.current);
+      renameSelected();
+    }
+
+    setEditingLabel(null);
+    setNewOptionText("");
+    setNewOptionColor(getDefaultColorForLabel(""));
+  };
+
+  const handleRemoveOption = async (label: string) => {
+    if (busy) return;
+    const opened = openCount.current;
+    setCheckingLabel(label);
+    const confirmed = await confirmDeleteOption({
+      column: "TARGETS",
+      label,
+      isSelected: selectedValues.includes(label),
+      isOpen: () => latest.current.showModal && openCount.current === opened,
+    });
+    setCheckingLabel(null);
+    if (!confirmed) return;
+
+    setTempOptions((prev) => prev.filter((opt) => opt.label !== label));
+    if (editingLabel === label) {
+      setEditingLabel(null);
       setNewOptionText("");
       setNewOptionColor(getDefaultColorForLabel(""));
     }
-  };
+    // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
 
-  const handleRemoveOption = (option: SelectOption) => {
-    console.log("handleRemoveOption called for:", option.label);
-    // 確認ダイアログを表示
-    const confirmDelete = () => {
-      console.log("Delete confirmed for:", option.label);
-      const updatedOptions = tempOptions.filter((opt) => opt.label !== option.label);
-      setTempOptions(updatedOptions);
-      // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
-
-      // 選択されていた場合は選択からも削除
-      if (selectedValues.includes(option.label)) {
-        const newSelectedValues = selectedValues.filter((v) => v !== option.label);
-        onValueChange(
-          newSelectedValues.length > 0 ? newSelectedValues.join(", ") : null
-        );
-      }
-    };
-    
-    if (Platform.OS === "web") {
-      if (window.confirm(`「${option.label}」を削除してもよろしいですか？`)) {
-        confirmDelete();
-      }
+    // 選択されていた場合は選択からも削除
+    const currentValues = splitValues(latest.current.value);
+    if (currentValues.includes(label)) {
+      deletedWhileSelected.current.add(label);
+      onValueChange(joinValues(currentValues.filter((v) => v !== label)));
     } else {
-      Alert.alert(
-        "選択肢を削除",
-        `「${option.label}」を削除してもよろしいですか？`,
-        [
-          {
-            text: "キャンセル",
-            style: "cancel",
-            onPress: () => {
-              console.log("Delete cancelled");
-            },
-          },
-          {
-            text: "削除",
-            style: "destructive",
-            onPress: confirmDelete,
-          },
-        ]
-      );
+      deletedWhileSelected.current.delete(label);
     }
   };
 
@@ -258,11 +289,47 @@ export function NotionMultiSelect({
     onValueChange(null);
   };
 
-  const handleConfirm = () => {
-    // モーダルを閉じる前にonOptionsChangeを呼び出す
-    // これにより、親コンポーネントがデータベースに保存する
-    // エラーハンドリングは親コンポーネントで行われる
-    onOptionsChange(tempOptions);
+  const handleOpen = () => {
+    valueAtOpen.current = value;
+    deletedWhileSelected.current.clear();
+    setShowModal(true);
+  };
+
+  // 選択も含めて、一覧を開いたときの状態に戻す（保存済みの名前の変更は残る）
+  const handleCancel = () => {
+    setTempOptions(options);
+    if (valueAtOpen.current !== value) onValueChange(valueAtOpen.current);
+    setShowModal(false);
+  };
+
+  // 枠の外を押すなどして閉じたとき。選び直した内容は残し、保存していない選択肢の追加・削除だけを取り消す
+  const handleDismiss = () => {
+    const has = (list: SelectOption[], label: string) => list.some((opt) => opt.label === label);
+    const kept = selectedValues.filter((v) => has(options, v) || !has(tempOptions, v));
+    const restored = [...deletedWhileSelected.current].filter(
+      (v) => has(options, v) && !has(tempOptions, v) && !kept.includes(v)
+    );
+    const next = joinValues([...kept, ...restored]);
+    if (next !== joinValues(selectedValues)) onValueChange(next);
+    setTempOptions(options);
+    setShowModal(false);
+  };
+
+  const handleConfirm = async () => {
+    if (busy) return;
+    const opened = openCount.current;
+    // 一覧を変更した場合は親コンポーネントが保存する。できなければ、開いたままにして変更を残す
+    // （エラーの表示は親コンポーネントで行われる）
+    if (tempOptions !== options) {
+      setIsSaving(true);
+      try {
+        if (!(await onOptionsChange(tempOptions))) return;
+        dropSavedDeletions(tempOptions);
+      } finally {
+        setIsSaving(false);
+      }
+      if (openCount.current !== opened) return; // 保存中に閉じて、開き直された
+    }
     setShowModal(false);
   };
 
@@ -281,44 +348,26 @@ export function NotionMultiSelect({
 
   // 並び替えボタンのハンドラー
   const handleMoveUp = (index: number) => {
-    if (index === 0 || !onOptionsChange) return;
     const option = displayedOptions[index];
-    const updatedOptions = [...tempOptions];
-    const originalIndex = updatedOptions.findIndex((opt) => opt.label === option.label);
-    if (originalIndex === -1 || originalIndex === 0) return;
-    
-    const temp = updatedOptions[originalIndex];
-    updatedOptions[originalIndex] = updatedOptions[originalIndex - 1];
-    updatedOptions[originalIndex - 1] = temp;
-    // orderを更新
-    updatedOptions.forEach((opt, i) => {
-      opt.order = i;
-    });
+    if (!option || !onOptionsChange || busy) return;
+    const updatedOptions = moveOption(tempOptions, option.label, -1);
+    if (!updatedOptions) return;
     setTempOptions(updatedOptions);
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
   };
 
   const handleMoveDown = (index: number) => {
-    if (index === displayedOptions.length - 1 || !onOptionsChange) return;
     const option = displayedOptions[index];
-    const updatedOptions = [...tempOptions];
-    const originalIndex = updatedOptions.findIndex((opt) => opt.label === option.label);
-    if (originalIndex === -1 || originalIndex === updatedOptions.length - 1) return;
-    
-    const temp = updatedOptions[originalIndex];
-    updatedOptions[originalIndex] = updatedOptions[originalIndex + 1];
-    updatedOptions[originalIndex + 1] = temp;
-    // orderを更新
-    updatedOptions.forEach((opt, i) => {
-      opt.order = i;
-    });
+    if (!option || !onOptionsChange || busy) return;
+    const updatedOptions = moveOption(tempOptions, option.label, 1);
+    if (!updatedOptions) return;
     setTempOptions(updatedOptions);
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
   };
 
   // 保存ボタンのハンドラー
   const handleSaveOrder = async () => {
-    if (!optionType || !onOptionsChange) return;
+    if (!optionType || !onOptionsChange || busy) return;
     try {
       setIsSaving(true);
       // displayedOptionsの順序に基づいてoptionsを更新
@@ -329,13 +378,14 @@ export function NotionMultiSelect({
           order: index,
         };
       });
-      await saveSelectOptions(optionType, updatedOptions, isKanaOrder ? 'kana' : 'custom');
+      await saveSelectOptions(optionType, updatedOptions, options, isKanaOrder ? 'kana' : 'custom');
       Alert.alert("保存完了", "並び順を保存しました");
       setTempOptions(updatedOptions);
-      // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
+      await onOptionsChange(updatedOptions, true); // 保存済みの内容を親の一覧にも反映する
+      dropSavedDeletions(updatedOptions);
     } catch (error) {
       console.error("Failed to save order:", error);
-      Alert.alert("エラー", "並び順の保存に失敗しました");
+      notifySaveError(error, "並び順の保存に失敗しました");
     } finally {
       setIsSaving(false);
     }
@@ -349,7 +399,7 @@ export function NotionMultiSelect({
       </Text>
       <TouchableOpacity
         style={styles.selectButton}
-        onPress={() => setShowModal(true)}
+        onPress={handleOpen}
       >
         <View style={styles.selectedContainer}>
           {selectedOptions.length === 0 ? (
@@ -385,12 +435,12 @@ export function NotionMultiSelect({
         visible={showModal}
         transparent={true}
         animationType="fade"
-        onRequestClose={() => setShowModal(false)}
+        onRequestClose={handleDismiss}
       >
         <TouchableOpacity
           style={styles.modalOverlay}
           activeOpacity={1}
-          onPress={() => setShowModal(false)}
+          onPress={handleDismiss}
         >
           <View
             style={styles.modalContent}
@@ -434,7 +484,7 @@ export function NotionMultiSelect({
                     <TouchableOpacity
                       style={styles.saveButton}
                       onPress={handleSaveOrder}
-                      disabled={isSaving}
+                      disabled={busy}
                     >
                       <Text style={styles.saveButtonText}>
                         {isSaving ? "保存中..." : "保存"}
@@ -445,7 +495,7 @@ export function NotionMultiSelect({
               </View>
             )}
 
-            {editingOptionIndex !== null ? (
+            {editingLabel !== null ? (
               <View style={styles.editOptionContainer}>
                 <Text style={styles.sectionTitle}>選択肢を編集</Text>
                 <TextInput
@@ -486,7 +536,7 @@ export function NotionMultiSelect({
                   <TouchableOpacity
                     style={[
                       styles.updateButton,
-                      !newOptionText.trim() && styles.updateButtonDisabled,
+                      (!newOptionText.trim() || isRenaming) && styles.updateButtonDisabled,
                     ]}
                     onPress={(e) => {
                       // 更新ボタンのクリックでモーダルが閉じないようにする
@@ -495,9 +545,9 @@ export function NotionMultiSelect({
                       }
                       handleUpdateOption();
                     }}
-                    disabled={!newOptionText.trim()}
+                    disabled={!newOptionText.trim() || isRenaming}
                   >
-                    <Text style={styles.updateButtonText}>更新</Text>
+                    <Text style={styles.updateButtonText}>{isRenaming ? "更新中..." : "更新"}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={styles.cancelButton}
@@ -506,7 +556,7 @@ export function NotionMultiSelect({
                       if (e && e.nativeEvent) {
                         e.stopPropagation();
                       }
-                      setEditingOptionIndex(null);
+                      setEditingLabel(null);
                       setNewOptionText("");
                       setNewOptionColor(getDefaultColorForLabel(""));
                     }}
@@ -535,10 +585,10 @@ export function NotionMultiSelect({
                   <TouchableOpacity
                     style={[
                       styles.addButton,
-                      !newOptionText.trim() && styles.addButtonDisabled,
+                      (!newOptionText.trim() || busy) && styles.addButtonDisabled,
                     ]}
                     onPress={handleAddOption}
-                    disabled={!newOptionText.trim()}
+                    disabled={!newOptionText.trim() || busy}
                   >
                     <Text style={styles.addButtonText}>追加</Text>
                   </TouchableOpacity>
@@ -607,12 +657,12 @@ export function NotionMultiSelect({
                         </TouchableOpacity>
                         <TouchableOpacity
                           style={styles.deleteButton}
-                          onPress={() => {
-                            console.log("Delete button pressed for:", option.label);
-                            handleRemoveOption(option);
-                          }}
+                          onPress={() => handleRemoveOption(option.label)}
+                          disabled={busy}
                         >
-                          <Text style={styles.deleteButtonText}>削除</Text>
+                          <Text style={styles.deleteButtonText}>
+                              {checkingLabel === option.label ? "確認中" : "削除"}
+                            </Text>
                         </TouchableOpacity>
                       </View>
                     )}
@@ -624,16 +674,14 @@ export function NotionMultiSelect({
             <View style={styles.buttonRow}>
               <TouchableOpacity
                 style={styles.cancelButton}
-                onPress={() => {
-                  setTempOptions(options);
-                  setShowModal(false);
-                }}
+                onPress={handleCancel}
               >
                 <Text style={styles.cancelButtonText}>キャンセル</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={styles.confirmButton}
+                style={[styles.confirmButton, busy && styles.updateButtonDisabled]}
                 onPress={handleConfirm}
+                disabled={busy}
               >
                 <Text style={styles.confirmButtonText}>決定</Text>
               </TouchableOpacity>

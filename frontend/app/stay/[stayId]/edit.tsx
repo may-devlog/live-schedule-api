@@ -18,9 +18,12 @@ import { NotionSelect } from "../../../components/notion-select";
 import { NotionDatePicker } from "../../../components/notion-date-picker";
 import type { SelectOption } from "../../../types/select-option";
 import {
+  getDefaultStayStatusOptions,
   loadStaySelectOptions,
   saveStaySelectOptions,
 } from "../../../utils/select-options-storage";
+import { notifySaveError } from "../../../utils/option-save-error";
+import { getStatusToSave } from "../../../utils/status-group";
 import { AppHeader, PublicFooter } from "../../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../../contexts/ThemeContext";
 
@@ -38,13 +41,6 @@ type Stay = {
   status: string;
 };
 
-// 宿泊ステータス用の固定カラー
-const STAY_STATUS_COLORS: Record<string, string> = {
-  Canceled: "#E5E7EB", // gray
-  Keep: "#BFDBFE",     // blue
-  Done: "#D1FAE5",     // green
-};
-
 export default function EditStayScreen() {
   const { colors } = useTheme();
   const styles = getStyles(colors);
@@ -52,6 +48,7 @@ export default function EditStayScreen() {
   const router = useRouter();
 
   const [statuses, setStatuses] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
   const [websiteOptions, setWebsiteOptions] = useState<SelectOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -79,14 +76,12 @@ export default function EditStayScreen() {
         } catch (error) {
           console.error("Error checking stay status existence:", error);
         }
-        return ["Canceled", "Keep", "Done"].map((str) => ({
-          label: str,
-          color: STAY_STATUS_COLORS[str] ?? undefined,
-        }));
+        return getDefaultStayStatusOptions();
       };
 
       const statusesData = await loadStayStatuses();
       setStatuses(statusesData);
+      setOptionsLoaded(true);
       
       // Website選択肢を取得
       try {
@@ -99,21 +94,27 @@ export default function EditStayScreen() {
     loadOptions();
   }, []);
 
-  const handleStatusesChange = async (newStatuses: SelectOption[]) => {
-    setStatuses(newStatuses);
+  const handleStatusesChange = async (newStatuses: SelectOption[], saved = false) => {
     try {
-      await saveStaySelectOptions("STATUS", newStatuses);
+      if (!saved) await saveStaySelectOptions("STATUS", newStatuses, statuses);
+      setStatuses(newStatuses);
+      return true;
     } catch (error) {
       console.error("Error saving stay statuses:", error);
+      notifySaveError(error);
+      return false;
     }
   };
 
-  const handleWebsiteOptionsChange = async (newOptions: SelectOption[]) => {
-    setWebsiteOptions(newOptions);
+  const handleWebsiteOptionsChange = async (newOptions: SelectOption[], saved = false) => {
     try {
-      await saveStaySelectOptions("WEBSITE", newOptions);
-    } catch (e) {
-      console.error("[EditStay] Failed to save website options:", e);
+      if (!saved) await saveStaySelectOptions("WEBSITE", newOptions, websiteOptions);
+      setWebsiteOptions(newOptions);
+      return true;
+    } catch (error) {
+      console.error("Failed to save website options:", error);
+      notifySaveError(error);
+      return false;
     }
   };
 
@@ -308,6 +309,14 @@ export default function EditStayScreen() {
       return;
     }
 
+    const statusToSave = getStatusToSave(status, statuses, "stay");
+    if (!statusToSave) {
+      const message = "ステータスを選択してください。";
+      if (Platform.OS === "web") window.alert(message);
+      else Alert.alert("必須項目", message);
+      return;
+    }
+
     const payload = {
       schedule_id: scheduleId,
       check_in: checkIn,
@@ -318,7 +327,7 @@ export default function EditStayScreen() {
       breakfast_flag: breakfastFlag,
       deadline: deadline || null,
       penalty: penaltyNum ?? null,
-      status: status || "Keep",
+      status: statusToSave,
     };
 
     try {
@@ -486,6 +495,7 @@ export default function EditStayScreen() {
         options={statuses}
         onValueChange={setStatus}
         onOptionsChange={handleStatusesChange}
+        defaultOptions={optionsLoaded ? getDefaultStayStatusOptions() : undefined}
         placeholder="選択してください"
         stayOptionType="STATUS"
       />

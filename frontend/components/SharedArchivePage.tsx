@@ -13,6 +13,7 @@ import { groupSchedulesNested, type GroupingField, type MainGroupingField, type 
 import { loadSelectOptionsMap } from "../utils/load-select-options-map";
 import { loadSelectOptions, loadStaySelectOptions } from "../utils/select-options-storage";
 import { fetchTrafficBySchedule } from "../utils/fetch-traffic-by-schedule";
+import { isCanceledSchedule } from "../utils/status-group";
 import { calculateTotalCostWithReturnFlag, type TrafficBySchedule } from "../utils/calculate-total-cost";
 import { fetchReadings, compareByReading } from "../utils/kana-reading";
 
@@ -235,7 +236,7 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
   }, [year, shareId, authenticated, fetchAvailableYears, fetchSchedules, fetchStays]);
 
   const visibleSchedules = useMemo(() => {
-    const visible = subGrouping === "status" ? schedules : schedules.filter((item) => item.status !== "Canceled");
+    const visible = subGrouping === "status" ? schedules : schedules.filter((item) => !isCanceledSchedule(item));
     return [...visible].sort((a, b) => compareSchedules(a, b, sortOrder));
   }, [schedules, subGrouping, sortOrder]);
 

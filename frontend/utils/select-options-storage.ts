@@ -1,6 +1,8 @@
 // 選択肢の永続化ユーティリティ
 // AsyncStorageを動的インポートで循環依存を回避
 import type { SelectOption } from "../types/select-option";
+import { throwIfConflict } from "./option-save-error";
+import { normalizeStatusOptions } from "./status-group";
 // 動的インポートで循環依存を回避（authenticatedFetch, getApiUrl）
 
 // 色の決定ロジックを関数内に移動してモジュール読み込み時の実行を回避
@@ -127,12 +129,12 @@ const DEFAULT_AREAS = [
 ];
 const DEFAULT_TARGETS: string[] = [];
 const DEFAULT_SELLERS = ["チケットぴあ", "イープラス", "ローチケ", "その他"];
-const DEFAULT_STATUSES = ["Canceled", "Pending", "Keep", "Done"];
+const DEFAULT_STATUSES = ["Pending", "Keep", "Done", "Canceled"];
 const DEFAULT_TRANSPORTATIONS = ["✈️ 飛行機", "🚄 新幹線", "🚅 特急", "🚃 在来線", "🚌 バス", "🚗 車", "🚕 タクシー", "その他"];
 const DEFAULT_GROUPS: string[] = [];
 
 // デフォルト選択肢を取得する関数
-function getDefaultOptions(
+export function getDefaultOptions(
   key: keyof typeof STORAGE_KEYS
 ): SelectOption[] {
   const defaults: Record<keyof typeof STORAGE_KEYS, string[]> = {
@@ -175,7 +177,12 @@ function getDefaultOptions(
       };
     });
   }
-  return optionsWithOrder;
+  return key === "STATUSES" ? normalizeStatusOptions(optionsWithOrder, "live") : optionsWithOrder;
+}
+
+// 宿泊ステータスのデフォルト選択肢を取得する関数（ライブ側と違いPendingは含まない）
+export function getDefaultStayStatusOptions(): SelectOption[] {
+  return normalizeStatusOptions(stringArrayToOptions(["Keep", "Done", "Canceled"]), "stay");
 }
 
 // データベースの選択肢にデフォルト選択肢の色情報のみを補完する関数
@@ -208,6 +215,14 @@ function mergeOptionsWithDefaults(
 export async function loadSelectOptions(
   key: keyof typeof STORAGE_KEYS,
   shareId?: string // 共有ページ用のshare_id（オプション）
+): Promise<SelectOption[]> {
+  const options = await loadStoredSelectOptions(key, shareId);
+  return key === "STATUSES" ? normalizeStatusOptions(options, "live") : options;
+}
+
+async function loadStoredSelectOptions(
+  key: keyof typeof STORAGE_KEYS,
+  shareId?: string
 ): Promise<SelectOption[]> {
   const defaultOptions = getDefaultOptions(key);
   // 動的インポートで循環依存を回避
@@ -459,6 +474,14 @@ export async function loadStaySelectOptions(
   key: keyof typeof STAY_STORAGE_KEYS,
   shareId?: string // 共有ページ用のshare_id（オプション）
 ): Promise<SelectOption[]> {
+  const options = await loadStoredStaySelectOptions(key, shareId);
+  return key === "STATUS" ? normalizeStatusOptions(options, "stay") : options;
+}
+
+async function loadStoredStaySelectOptions(
+  key: keyof typeof STAY_STORAGE_KEYS,
+  shareId?: string
+): Promise<SelectOption[]> {
   // 動的インポートで循環依存を回避
   const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
   
@@ -526,10 +549,24 @@ export async function loadStaySelectOptions(
   return [];
 }
 
+// サーバーへの保存に成功したあと、端末のキャッシュを更新する
+// 失敗しても保存は済んでいるため、エラーにしない（画面が古い一覧のままになり、次の保存が競合になるのを防ぐ）
+async function updateCache(entries: Record<string, string>): Promise<void> {
+  try {
+    const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
+    for (const [key, value] of Object.entries(entries)) await AsyncStorage.setItem(key, value);
+  } catch (error) {
+    console.warn("[SelectOptions] Failed to update the local cache:", error);
+  }
+}
+
 // 選択肢を保存する（データベースに保存し、成功した場合のみローカルストレージにも保存）
+// previousには画面が変更前に持っていた一覧を渡す。サーバーに保存済みの一覧と
+// 違う場合（別の端末で変更された場合など）は、上書きせずにOptionConflictErrorになる
 export async function saveSelectOptions(
   key: keyof typeof STORAGE_KEYS,
   options: SelectOption[],
+  previous: SelectOption[],
   sortOrder?: string // 'kana' または 'custom'
 ): Promise<void> {
   // 動的インポートで循環依存を回避
@@ -547,7 +584,7 @@ export async function saveSelectOptions(
       finalSortOrder = 'custom';
     }
   }
-  const payload = { options, sort_order: finalSortOrder };
+  const payload = { options, sort_order: finalSortOrder, previous };
   console.log(`[SelectOptions] Saving ${key} to database:`, url);
   console.log(`[SelectOptions] Payload:`, JSON.stringify(payload, null, 2));
   
@@ -560,6 +597,7 @@ export async function saveSelectOptions(
   console.log(`[SelectOptions] Response status:`, res.status);
   console.log(`[SelectOptions] Response headers:`, Object.fromEntries(res.headers.entries()));
   
+  await throwIfConflict(res);
   if (!res.ok) {
     const errorText = await res.text();
     console.error(`[SelectOptions] Failed to save ${key} to database:`, res.status, errorText);
@@ -567,13 +605,14 @@ export async function saveSelectOptions(
   }
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存（キャッシュ）
-  const result = await res.json();
+  const result = await res.json().catch(() => null);
   console.log(`[SelectOptions] Successfully saved ${key} to database:`, result);
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存
-  await AsyncStorage.setItem(STORAGE_KEYS[key], JSON.stringify(options));
-  await AsyncStorage.setItem(`${STORAGE_KEYS[key]}_sort_order`, finalSortOrder);
-  console.log(`[SelectOptions] Saved ${key} to local storage`);
+  await updateCache({
+    [STORAGE_KEYS[key]]: JSON.stringify(options),
+    [`${STORAGE_KEYS[key]}_sort_order`]: finalSortOrder,
+  });
 }
 
 // 選択肢の並び順を取得する
@@ -600,6 +639,7 @@ export async function saveSelectOptionsSortOrder(
   
   // 現在の選択肢を取得（データベースから、またはローカルストレージから）
   let currentOptions: SelectOption[] = [];
+  let existsOnServer = false; // 保存済みなら、空の一覧でもそのまま使う
   try {
     // まずデータベースから取得を試みる
     const res = await authenticatedFetch(getApiUrl(`/select-options/${key.toLowerCase()}`));
@@ -607,13 +647,14 @@ export async function saveSelectOptionsSortOrder(
       const data = await res.json();
       // 新しい形式（{ options, sort_order }）と古い形式（配列）の両方に対応
       currentOptions = Array.isArray(data) ? data : (data.options || []);
+      existsOnServer = !Array.isArray(data) && data.exists === true;
     }
   } catch (error) {
     console.log(`[SelectOptions] Failed to load from database, trying local storage:`, error);
   }
   
   // データベースにない場合は、ローカルストレージから読み込む
-  if (currentOptions.length === 0) {
+  if (!existsOnServer && currentOptions.length === 0) {
     try {
       const stored = await AsyncStorage.getItem(STORAGE_KEYS[key]);
       if (stored) {
@@ -625,14 +666,14 @@ export async function saveSelectOptionsSortOrder(
   }
   
   // 選択肢が空の場合は、デフォルト選択肢を使用
-  if (currentOptions.length === 0) {
+  if (!existsOnServer && currentOptions.length === 0) {
     const defaultOptions = getDefaultOptions(key);
     currentOptions = defaultOptions;
   }
   
   // データベースに保存（選択肢とsort_orderの両方を更新）
   const url = getApiUrl(`/select-options/${key.toLowerCase()}`);
-  const payload = { options: currentOptions, sort_order: sortOrder };
+  const payload = { options: currentOptions, sort_order: sortOrder, previous: currentOptions };
   console.log(`[SelectOptions] Saving sort order for ${key} to database:`, url);
   console.log(`[SelectOptions] Payload:`, JSON.stringify(payload, null, 2));
   
@@ -644,6 +685,7 @@ export async function saveSelectOptionsSortOrder(
   
   console.log(`[SelectOptions] Response status:`, res.status);
   
+  await throwIfConflict(res);
   if (!res.ok) {
     const errorText = await res.text();
     console.error(`[SelectOptions] Failed to save sort order for ${key} to database:`, res.status, errorText);
@@ -651,24 +693,24 @@ export async function saveSelectOptionsSortOrder(
   }
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存（キャッシュ）
-  const result = await res.json();
+  const result = await res.json().catch(() => null);
   console.log(`[SelectOptions] Successfully saved sort order for ${key} to database:`, result);
   
-  await AsyncStorage.setItem(`${STORAGE_KEYS[key]}_sort_order`, sortOrder);
-  console.log(`[SelectOptions] Saved sort order for ${key} to local storage`);
+  await updateCache({ [`${STORAGE_KEYS[key]}_sort_order`]: sortOrder });
 }
 
 // ホテル用選択肢を保存する（データベースに保存し、成功した場合のみローカルストレージにも保存）
+// previousの扱いはsaveSelectOptionsと同じ
 export async function saveStaySelectOptions(
   key: keyof typeof STAY_STORAGE_KEYS,
-  options: SelectOption[]
+  options: SelectOption[],
+  previous: SelectOption[]
 ): Promise<void> {
   // 動的インポートで循環依存を回避
   const { authenticatedFetch, getApiUrl } = await import("./api");
-  const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
   // まずデータベースに保存
   const url = getApiUrl(`/stay-select-options/${key}`);
-  const payload = { options };
+  const payload = { options, previous };
   console.log(`[StaySelectOptions] Saving ${key} to database:`, url);
   console.log(`[StaySelectOptions] Payload:`, JSON.stringify(payload, null, 2));
   
@@ -681,6 +723,7 @@ export async function saveStaySelectOptions(
   console.log(`[StaySelectOptions] Response status:`, res.status);
   console.log(`[StaySelectOptions] Response headers:`, Object.fromEntries(res.headers.entries()));
   
+  await throwIfConflict(res);
   if (!res.ok) {
     const errorText = await res.text();
     console.error(`[StaySelectOptions] Failed to save ${key} to database:`, res.status, errorText);
@@ -688,12 +731,11 @@ export async function saveStaySelectOptions(
   }
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存（キャッシュ）
-  const result = await res.json();
+  const result = await res.json().catch(() => null);
   console.log(`[StaySelectOptions] Successfully saved ${key} to database:`, result);
   
   // データベースへの保存が成功した場合のみ、ローカルストレージにも保存
-  await AsyncStorage.setItem(STAY_STORAGE_KEYS[key], JSON.stringify(options));
-  console.log(`[StaySelectOptions] Saved ${key} to local storage`);
+  await updateCache({ [STAY_STORAGE_KEYS[key]]: JSON.stringify(options) });
 }
 
 // ホテル用選択肢の並び順を取得する

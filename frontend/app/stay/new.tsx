@@ -17,21 +17,17 @@ import { NotionSelect } from "../../components/notion-select";
 import { NotionDatePicker } from "../../components/notion-date-picker";
 import type { SelectOption } from "../../types/select-option";
 import {
+  getDefaultStayStatusOptions,
   loadStaySelectOptions,
   saveStaySelectOptions,
 } from "../../utils/select-options-storage";
+import { notifySaveError } from "../../utils/option-save-error";
+import { getInitialStatus, getStatusToSave } from "../../utils/status-group";
 import { useEffect } from "react";
 import { NotionRelation } from "../../components/notion-relation";
 import type { Schedule } from "../HomeScreen";
 import { AppHeader, PublicFooter } from "../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../contexts/ThemeContext";
-
-// 宿泊ステータス用の固定カラー
-const STAY_STATUS_COLORS: Record<string, string> = {
-  Canceled: "#E5E7EB", // gray
-  Keep: "#BFDBFE",     // blue
-  Done: "#D1FAE5",     // green
-};
 
 type Stay = {
   id: number;
@@ -60,6 +56,7 @@ export default function NewStayScreen() {
   const [scheduleId, setScheduleId] = useState<string | null>(initialScheduleId || null);
   const [allSchedules, setAllSchedules] = useState<Schedule[]>([]);
   const [statuses, setStatuses] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
   const [websiteOptions, setWebsiteOptions] = useState<SelectOption[]>([]);
   const [website, setWebsite] = useState<string | null>(null);
   useEffect(() => {
@@ -85,14 +82,13 @@ export default function NewStayScreen() {
         } catch (error) {
           console.error("Error checking stay status existence:", error);
         }
-        return ["Canceled", "Keep", "Done"].map((str) => ({
-          label: str,
-          color: STAY_STATUS_COLORS[str] ?? undefined,
-        }));
+        return getDefaultStayStatusOptions();
       };
 
       const statusesData = await loadStayStatuses();
       setStatuses(statusesData);
+      setStatus((current) => current ?? getInitialStatus(statusesData, "stay"));
+      setOptionsLoaded(true);
       
       // Website選択肢を取得
       try {
@@ -205,21 +201,27 @@ export default function NewStayScreen() {
     }
   }, [scheduleId, copyFrom, allSchedules]); // checkInを依存配列から削除して無限ループを防ぐ
 
-  const handleStatusesChange = async (newStatuses: SelectOption[]) => {
-    setStatuses(newStatuses);
+  const handleStatusesChange = async (newStatuses: SelectOption[], saved = false) => {
     try {
-      await saveStaySelectOptions("STATUS", newStatuses);
+      if (!saved) await saveStaySelectOptions("STATUS", newStatuses, statuses);
+      setStatuses(newStatuses);
+      return true;
     } catch (error) {
       console.error("Error saving stay statuses:", error);
+      notifySaveError(error);
+      return false;
     }
   };
 
-  const handleWebsiteOptionsChange = async (newOptions: SelectOption[]) => {
-    setWebsiteOptions(newOptions);
+  const handleWebsiteOptionsChange = async (newOptions: SelectOption[], saved = false) => {
     try {
-      await saveStaySelectOptions("WEBSITE", newOptions);
-    } catch (e) {
-      console.error("[NewStay] Failed to save website options:", e);
+      if (!saved) await saveStaySelectOptions("WEBSITE", newOptions, websiteOptions);
+      setWebsiteOptions(newOptions);
+      return true;
+    } catch (error) {
+      console.error("Failed to save website options:", error);
+      notifySaveError(error);
+      return false;
     }
   };
 
@@ -316,7 +318,7 @@ export default function NewStayScreen() {
   const [deadline, setDeadline] = useState<string | null>(null);
   const [deadlineError, setDeadlineError] = useState<string | null>(null);
   const [penalty, setPenalty] = useState("");
-  const [status, setStatus] = useState<string | null>("Keep");
+  const [status, setStatus] = useState<string | null>(null); // 選択肢の読み込み後に初期値を入れる
   const [submitting, setSubmitting] = useState(false);
   const isInitialLoad = useRef(true);
   const deadlineManuallySet = useRef(false); // ユーザーが手動で設定したかどうか
@@ -353,6 +355,14 @@ export default function NewStayScreen() {
       return;
     }
 
+    const statusToSave = getStatusToSave(status, statuses, "stay");
+    if (!statusToSave) {
+      const message = "ステータスを選択してください。";
+      if (Platform.OS === "web") window.alert(message);
+      else Alert.alert("必須項目", message);
+      return;
+    }
+
     const payload = {
       schedule_id: Number(scheduleId),
       check_in: checkIn,
@@ -363,7 +373,7 @@ export default function NewStayScreen() {
       breakfast_flag: breakfastFlag,
       deadline: deadline || null,
       penalty: penaltyNum ?? null,
-      status: status || "Keep",
+      status: statusToSave,
     };
 
     try {
@@ -534,6 +544,7 @@ export default function NewStayScreen() {
         options={statuses}
         onValueChange={setStatus}
         onOptionsChange={handleStatusesChange}
+        defaultOptions={optionsLoaded ? getDefaultStayStatusOptions() : undefined}
         placeholder="選択してください"
         stayOptionType="STATUS"
       />

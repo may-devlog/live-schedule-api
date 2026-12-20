@@ -18,9 +18,11 @@ import { NotionSelect } from "../../../components/notion-select";
 import { NotionDatePicker } from "../../../components/notion-date-picker";
 import type { SelectOption } from "../../../types/select-option";
 import {
+  getDefaultOptions,
   loadSelectOptions,
   saveSelectOptions,
 } from "../../../utils/select-options-storage";
+import { notifySaveError } from "../../../utils/option-save-error";
 import { AppHeader, PublicFooter } from "../../../components/GenBGTBrand";
 import { useTheme, type ThemeColors } from "../../../contexts/ThemeContext";
 import { suggestTrafficReservationStart } from "../../../utils/traffic-reservation-start";
@@ -49,6 +51,7 @@ export default function EditTrafficScreen() {
   const router = useRouter();
 
   const [transportations, setTransportations] = useState<SelectOption[]>([]);
+  const [optionsLoaded, setOptionsLoaded] = useState(false); // 選択肢の読み込みが終わったか
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
@@ -56,15 +59,21 @@ export default function EditTrafficScreen() {
     const loadOptions = async () => {
       const trans = await loadSelectOptions("TRANSPORTATIONS");
       setTransportations(trans);
+      setOptionsLoaded(true);
     };
     loadOptions();
   }, []);
 
-  const handleTransportationsChange = async (
-    newTransportations: SelectOption[]
-  ) => {
-    setTransportations(newTransportations);
-    await saveSelectOptions("TRANSPORTATIONS", newTransportations);
+  const handleTransportationsChange = async (newTransportations: SelectOption[], saved = false) => {
+    try {
+      if (!saved) await saveSelectOptions("TRANSPORTATIONS", newTransportations, transportations);
+      setTransportations(newTransportations);
+      return true;
+    } catch (error) {
+      console.error("Failed to save transportations:", error);
+      notifySaveError(error);
+      return false;
+    }
   };
 
   const [date, setDate] = useState<string | null>(null);
@@ -265,6 +274,7 @@ export default function EditTrafficScreen() {
         options={transportations}
         onValueChange={setTransportation}
         onOptionsChange={handleTransportationsChange}
+        defaultOptions={optionsLoaded ? getDefaultOptions("TRANSPORTATIONS") : undefined}
         placeholder="選択してください"
         isTransportation={true}
         optionType="TRANSPORTATIONS"

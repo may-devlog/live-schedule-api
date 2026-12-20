@@ -55,7 +55,8 @@ export type Schedule = {
   stay_fee?: number | null;
   travel_cost?: number | null;
   total_cost?: number | null;
-  status: string; // "Canceled" | "Pending" | "Keep" | "Done"
+  status: string;
+  is_canceled?: boolean; // statusが「キャンセル」の枠の選択肢か
   related_schedule_ids?: number[];
   traffic_ids?: string[];
   stay_ids?: string[];
@@ -85,6 +86,7 @@ import { ScheduleCalendar } from "../components/ScheduleCalendar";
 import { NotionTag } from "../components/notion-tag";
 import { getOptionColorSync } from "../utils/get-option-color";
 import { fetchAreaColors } from "../utils/fetch-area-colors";
+import { isCanceledSchedule } from "../utils/status-group";
 import { calculateTotalCostWithReturnFlag, type TrafficBySchedule } from "../utils/calculate-total-cost";
 
 export default function HomeScreen() {
@@ -371,7 +373,7 @@ export default function HomeScreen() {
       const data: Schedule[] = await res.json();
       console.log("Schedules received:", data.length, "items");
       
-      const visibleSchedules = data.filter((schedule) => schedule.status !== "Canceled");
+      const visibleSchedules = data.filter((schedule) => !isCanceledSchedule(schedule));
 
       // 全スケジュールを保存（カレンダー用）
       setAllSchedules(visibleSchedules);
