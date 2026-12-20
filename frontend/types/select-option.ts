@@ -203,18 +203,19 @@ export function appendOption(
   return [...sortByOrder(options), newOption].map((opt, i) => ({ ...opt, order: i }));
 }
 
-// カスタム順で選択肢を1つ上(-1)または下(1)へ移動し、orderを0からの連番に振り直す
+// カスタム順で選択肢を、targetLabelの選択肢がある位置へ移動し、orderを0からの連番に振り直す
 // 画面の表示順と同じ並びを基準にする。移動できない場合はnullを返す
 export function moveOption(
   options: SelectOption[],
   label: string,
-  direction: -1 | 1
+  targetLabel: string
 ): SelectOption[] | null {
   const sorted = sortByOrder(options);
   const from = sorted.findIndex((opt) => opt.label === label);
-  const to = from + direction;
-  if (from === -1 || to < 0 || to >= sorted.length) return null;
-  [sorted[from], sorted[to]] = [sorted[to], sorted[from]];
+  const to = sorted.findIndex((opt) => opt.label === targetLabel);
+  if (from === -1 || to === -1 || from === to) return null;
+  const [moved] = sorted.splice(from, 1);
+  sorted.splice(to, 0, moved);
   return sorted.map((opt, i) => ({ ...opt, order: i }));
 }
 

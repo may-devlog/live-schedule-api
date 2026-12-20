@@ -24,7 +24,7 @@ export default function GuideScreen() {
       body: '公演名・日時・会場・出演者・グループなどを登録します。グループ・カテゴリ・エリア・お目当てなどの選択肢は自分で自由に作成でき、色や並び順（五十音順・カスタム順）も自由にカスタマイズできます。登録した予定はカレンダーとNEXT LIVEに反映されます。',
       images: [
         { source: require('@/assets/images/guide/schedule-new-form.png'), caption: 'ライブの登録画面', aspectRatio: 16 / 9 },
-        { source: require('@/assets/images/guide/select-options-reorder.png'), caption: '選択肢は自分で作成でき、↑↓で並び順も自由に変更できます', aspectRatio: 1333 / 1600 },
+        { source: require('@/assets/images/guide/select-options-reorder.png'), caption: '選択肢は自分で作成でき、ドラッグで並び順も自由に変更できます', aspectRatio: 1332 / 1818 },
         { source: require('@/assets/images/guide/select-options-color.png'), caption: '選択肢ごとに色も自由にカスタマイズできます', aspectRatio: 1333 / 1600 },
       ],
     },
@@ -83,7 +83,7 @@ export default function GuideScreen() {
       heading: '9. プレミアムプランでできること',
       body: 'プレミアムプラン（月額400円、初回1ヶ月の無料トライアルあり）に登録すると、共有ページの公開と、アーカイブの無制限閲覧（無料プランは直近2年分まで）が可能になります。さらにアーカイブ画面では、メイン・サブの2軸でグループ・カテゴリ・エリア・お目当てなどを組み合わせてグループ化でき、過去のライブを自分の見たい切り口で振り返れます。設定はアカウントメニューからいつでも変更できます。無料トライアルは終了すると自動で有料プランへ移行するため、継続しない場合は終了前（App Storeでお申し込みの場合は終了の24時間以上前）に解約してください。トライアルはWebとアプリをあわせて1アカウント1回までです。',
       images: [
-        { source: require('@/assets/images/guide/account-menu-premium.png'), caption: '共有化やプレミアムプランの設定はアカウントメニューから', aspectRatio: 977 / 1600 },
+        { source: require('@/assets/images/guide/account-menu-premium.png'), caption: '共有化やプレミアムプランの設定はアカウントメニューから', aspectRatio: 440 / 900 },
         { source: require('@/assets/images/guide/archive-grouping.png'), caption: 'アーカイブ画面。メインを「お目当て」、サブを「グループ」にしてまとめて表示' },
       ],
     }] : []),
