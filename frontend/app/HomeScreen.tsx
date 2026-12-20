@@ -56,7 +56,7 @@ export type Schedule = {
   travel_cost?: number | null;
   total_cost?: number | null;
   status: string;
-  is_canceled?: boolean; // statusが「キャンセル」の枠の選択肢か
+  is_canceled?: boolean; // statusが「取消」の枠の選択肢か
   related_schedule_ids?: number[];
   traffic_ids?: string[];
   stay_ids?: string[];

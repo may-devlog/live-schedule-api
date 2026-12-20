@@ -1,4 +1,4 @@
-// 使用中のステータスが「キャンセル」の枠に入る、または枠から出るときの確認
+// 使用中のステータスが「取消」の枠に入る、または枠から出るときの確認
 import { Alert, Platform } from "react-native";
 import { fetchUsage } from "./confirm-delete-option";
 import type { StatusKind } from "./status-group";
@@ -29,7 +29,7 @@ export async function confirmCanceledChange(params: {
   if (Platform.OS === "web") return window.confirm(message);
   return new Promise((resolve) => {
     Alert.alert(
-      toCanceled ? "「キャンセル」の枠に入れる" : "「キャンセル」の枠から出す",
+      toCanceled ? "「取消」の枠に入れる" : "「取消」の枠から出す",
       message,
       [
         { text: "キャンセル", style: "cancel", onPress: () => resolve(false) },

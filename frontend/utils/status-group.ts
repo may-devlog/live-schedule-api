@@ -1,4 +1,4 @@
-// ステータスの選択肢を分ける4つの枠（保留・予約済み・終了・キャンセル）の共通処理
+// ステータスの選択肢を分ける4つの枠（保留・予約済み・終了・取消）の共通処理
 import type { SelectOption, StatusGroup } from "../types/select-option";
 import { sortByOrder } from "../types/select-option";
 
@@ -9,7 +9,7 @@ export const STATUS_GROUP_LABELS: Record<StatusGroup, string> = {
   pending: "保留",
   booked: "予約済み",
   done: "終了",
-  canceled: "キャンセル",
+  canceled: "取消",
 };
 
 const STATUS_GROUPS: Record<StatusKind, StatusGroup[]> = {
@@ -38,9 +38,9 @@ export function getStatusGroup(option: SelectOption, kind: StatusKind): StatusGr
   return group && groups.includes(group) ? group : groups[0];
 }
 
-// この名前を使うデータがキャンセル扱いになるか。サーバー（status_group.rsのis_canceled）と同じ規則で判定する
+// この名前を使うデータが取消扱いになるか。サーバー（status_group.rsのis_canceled）と同じ規則で判定する
 // 完全に一致する選択肢を優先し、無ければ前後の空白を除いて一致する選択肢、それも無ければ名前から判断する
-// 候補の枠が割れていれば、キャンセルとしない
+// 候補の枠が割れていれば、取消としない
 export function isCanceledLabel(label: string, options: SelectOption[], kind: StatusKind): boolean {
   const exact = options.filter((opt) => opt.label === label);
   const matched = exact.length > 0 ? exact : options.filter((opt) => opt.label.trim() === label.trim());

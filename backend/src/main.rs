@@ -844,11 +844,11 @@ async fn send_deadline_notification_email(
         Err(_) => {
             // 開発環境: コンソールに出力
             println!("[DEADLINE_NOTIFICATION] RESEND_API_KEY not found, using development mode (console output)");
-            println!("=== キャンセル期限通知（開発環境） ===");
+            println!("=== 取消料発生日時の通知（開発環境） ===");
             println!("宛先: {}", email);
-            println!("件名: キャンセル期限が近づいています");
+            println!("件名: 取消料発生日時が近づいています");
             println!("本文:");
-            println!("宿泊施設「{}」のキャンセル期限が24時間以内に迫っています。", hotel_name);
+            println!("宿泊施設「{}」の取消料発生日時が24時間以内に迫っています。", hotel_name);
             println!("期限日時: {}", deadline);
             println!("関連イベント: {}", schedule_title);
             println!("===========================");
@@ -859,14 +859,14 @@ async fn send_deadline_notification_email(
     // 本番環境: Resend APIを使用
     println!("[DEADLINE_NOTIFICATION] RESEND_API_KEY found, using Resend API");
     let email_body = format!(
-        r#"<p>宿泊施設「{}」のキャンセル期限が24時間以内に迫っています。</p><p><strong>期限日時:</strong> {}</p><p><strong>関連イベント:</strong> {}</p><p>キャンセルをご検討の場合は、期限までに手続きをお願いします。</p>"#,
-        hotel_name, deadline, schedule_title
+        r#"<p>宿泊施設「{}」の取消料発生日時が24時間以内に迫っています。</p><p><strong>期限日時:</strong> {}</p><p><strong>関連イベント:</strong> {}</p><p>取消をご検討の場合は、期限までに手続きをお願いします。</p>"#,
+        html_escape(hotel_name), html_escape(deadline), html_escape(schedule_title)
     );
     
     let resend = Resend::new(&api_key);
     let from = get_email_from();
     let to = [email];
-    let subject = "キャンセル期限が近づいています";
+    let subject = "取消料発生日時が近づいています";
     
     let email_options = CreateEmailBaseOptions::new(&from, to, subject)
         .with_html(&email_body);
@@ -879,11 +879,11 @@ async fn send_deadline_notification_email(
         Err(e) => {
             eprintln!("[DEADLINE_NOTIFICATION] Failed to send deadline notification email to {}: {:?}", email, e);
             // フォールバック: コンソールに出力
-            println!("=== キャンセル期限通知（フォールバック） ===");
+            println!("=== 取消料発生日時の通知（フォールバック） ===");
             println!("宛先: {}", email);
-            println!("件名: キャンセル期限が近づいています");
+            println!("件名: 取消料発生日時が近づいています");
             println!("本文:");
-            println!("宿泊施設「{}」のキャンセル期限が24時間以内に迫っています。", hotel_name);
+            println!("宿泊施設「{}」の取消料発生日時が24時間以内に迫っています。", hotel_name);
             println!("期限日時: {}", deadline);
             println!("関連イベント: {}", schedule_title);
             println!("===========================");
@@ -907,7 +907,7 @@ async fn send_reservation_start_notification_email(
     };
     let body = format!(
         r#"<p>交通「{}」の予約開始日時が24時間以内に迫っています。</p><p><strong>予約開始日時:</strong> {}</p><p><strong>関連イベント:</strong> {}</p>"#,
-        route, reservation_start, schedule_title
+        html_escape(route), html_escape(reservation_start), html_escape(schedule_title)
     );
     let resend = Resend::new(&api_key);
     resend.emails.send(
@@ -1499,7 +1499,7 @@ struct Schedule {
     total_cost: Option<i32>,  // = Ticket fee + Drink fee + Other + Travel cost
 
     status: String,
-    is_canceled: bool, // statusが「キャンセル」の枠の選択肢か
+    is_canceled: bool, // statusが「取消」の枠の選択肢か
 
     // Relation：他のライブ（自己リレーション）
     related_schedule_ids: Vec<i32>,
@@ -1551,7 +1551,7 @@ struct ScheduleRow {
     created_at: Option<String>,
     updated_at: Option<String>,
     user_seq: Option<i32>,
-    status_options: Option<String>, // 持ち主のステータスの選択肢（JSON）。キャンセルの枠の判定に使う
+    status_options: Option<String>, // 持ち主のステータスの選択肢（JSON）。取消の枠の判定に使う
 }
 
 #[derive(Debug, Deserialize)]
@@ -1780,7 +1780,7 @@ struct PublicSchedule {
     status: String,
     related_schedule_ids: Vec<String>, // 関連スケジュールのpublic_id
     is_public: bool,
-    is_canceled: bool, // statusが「キャンセル」の枠の選択肢か
+    is_canceled: bool, // statusが「取消」の枠の選択肢か
     travel_sharing_enabled: bool,
 }
 
@@ -1813,7 +1813,7 @@ struct PublicScheduleRow {
     status: String,
     related_schedule_ids: Option<String>, // JSON形式（内部id）で保存
     is_public: i32,
-    status_options: Option<String>, // 持ち主のステータスの選択肢（JSON）。キャンセルの枠の判定に使う
+    status_options: Option<String>, // 持ち主のステータスの選択肢（JSON）。取消の枠の判定に使う
 }
 
 #[derive(Serialize, Clone)]
@@ -8327,7 +8327,7 @@ async fn delete_push_token(
     Ok(Json(serde_json::json!({ "success": true })))
 }
 
-// キャンセル期限が24時間以内の宿泊情報をチェックし、通知を作成・送信
+// 取消料発生日時が24時間以内の宿泊情報をチェックし、通知を作成・送信
 async fn check_deadline_notifications(pool: &Pool<Sqlite>) -> Result<(), Box<dyn std::error::Error>> {
     let now = Utc::now();
     let one_day_later = now + chrono::Duration::hours(24);
@@ -8357,7 +8357,7 @@ async fn check_deadline_notifications(pool: &Pool<Sqlite>) -> Result<(), Box<dyn
     .await?;
 
     for (stay_id, schedule_id, user_id, hotel_name, deadline_str, schedule_title, schedule_user_seq, status, status_options) in stays {
-        // ステータスが「キャンセル」の枠の宿泊には通知しない
+        // ステータスが「取消」の枠の宿泊には通知しない
         if status_group::is_canceled(&status, status_options.as_deref()) {
             continue;
         }
@@ -8417,7 +8417,7 @@ async fn check_deadline_notifications(pool: &Pool<Sqlite>) -> Result<(), Box<dyn
                 .to_string();
 
             // 未作成の場合のみアプリ内通知を作成する
-            let notification_title = format!("キャンセル期限が近づいています: {}", hotel_name);
+            let notification_title = format!("取消料発生日時が近づいています: {}", hotel_name);
             let notification_message = format!("期限日時: {}\n関連イベント: {}", formatted_deadline, schedule_title);
             let created_at = Utc::now().to_rfc3339();
 
@@ -8924,7 +8924,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(apple_billing::reconcile(pool.clone()));
     tokio::spawn(google_play_billing::reconcile(pool.clone()));
 
-    // バックグラウンドでキャンセル期限通知を定期的にチェック
+    // バックグラウンドで取消料発生日時の通知を定期的にチェック
     let pool_clone = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(30 * 60)); // 30分ごと
