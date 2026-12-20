@@ -860,7 +860,7 @@ async fn send_deadline_notification_email(
     println!("[DEADLINE_NOTIFICATION] RESEND_API_KEY found, using Resend API");
     let email_body = format!(
         r#"<p>宿泊施設「{}」の取消料発生日時が24時間以内に迫っています。</p><p><strong>期限日時:</strong> {}</p><p><strong>関連イベント:</strong> {}</p><p>取消をご検討の場合は、期限までに手続きをお願いします。</p>"#,
-        hotel_name, deadline, schedule_title
+        html_escape(hotel_name), html_escape(deadline), html_escape(schedule_title)
     );
     
     let resend = Resend::new(&api_key);
@@ -907,7 +907,7 @@ async fn send_reservation_start_notification_email(
     };
     let body = format!(
         r#"<p>交通「{}」の予約開始日時が24時間以内に迫っています。</p><p><strong>予約開始日時:</strong> {}</p><p><strong>関連イベント:</strong> {}</p>"#,
-        route, reservation_start, schedule_title
+        html_escape(route), html_escape(reservation_start), html_escape(schedule_title)
     );
     let resend = Resend::new(&api_key);
     resend.emails.send(
