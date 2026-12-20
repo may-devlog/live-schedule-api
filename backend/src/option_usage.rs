@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite, SqliteConnection};
 
 use crate::{
-    fetch_user_plan, free_plan_earliest_archive_year, has_paid_access, parse_year_prefix,
+    fetch_user_plan, free_plan_earliest_archive_year, has_paid_access, option_store::labels, parse_year_prefix,
     schedule_datetime, AuthenticatedUser, ErrorResponse,
 };
 
@@ -96,10 +96,11 @@ pub async fn any_in_use(
 }
 
 // earliest_visible_yearがNoneの場合は閲覧制限なし（有料プラン・トライアル中）
-fn count_usage(column: &str, rows: &[UsageRow], label: &str, earliest_visible_year: Option<i32>) -> OptionUsage {
+// othersは一覧にある他の選択肢
+fn count_usage(column: &str, rows: &[UsageRow], label: &str, others: &[&str], earliest_visible_year: Option<i32>) -> OptionUsage {
     let mut usage = OptionUsage { count: 0, hidden: 0 };
     for row in rows {
-        if !uses(row, label, &[]) {
+        if !uses(row, label, others) {
             continue;
         }
         usage.count += 1;
@@ -110,6 +111,34 @@ fn count_usage(column: &str, rows: &[UsageRow], label: &str, earliest_visible_ye
         }
     }
     usage
+}
+
+// 保存済みの一覧にある、label以外の選択肢
+async fn other_labels(
+    pool: &Pool<Sqlite>,
+    user_id: i64,
+    column: &str,
+    label: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    let (sql, option_type) = match column.strip_prefix("stay_") {
+        Some(name) => (
+            "SELECT options_json FROM stay_select_options WHERE user_id = ? AND option_type = ?",
+            name.to_uppercase(),
+        ),
+        None => (
+            "SELECT options_json FROM select_options WHERE user_id = ? AND option_type = ?",
+            column.to_string(),
+        ),
+    };
+    let json: Option<String> = sqlx::query_scalar(sql)
+        .bind(user_id)
+        .bind(option_type)
+        .fetch_optional(pool)
+        .await?;
+    let options: Vec<serde_json::Value> = json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    Ok(labels(&options).into_iter().filter(|l| *l != label).map(str::to_string).collect())
 }
 
 fn database_error(e: sqlx::Error) -> (StatusCode, Json<ErrorResponse>) {
@@ -143,6 +172,11 @@ pub async fn get_option_usage(
         .await
         .map_err(database_error)?;
 
+    let others = other_labels(&pool, user.user_id as i64, &column, &query.label)
+        .await
+        .map_err(database_error)?;
+    let others: Vec<&str> = others.iter().map(String::as_str).collect();
+
     let (plan, trial_started_at) = fetch_user_plan(&pool, user.user_id)
         .await
         .map_err(database_error)?;
@@ -152,7 +186,7 @@ pub async fn get_option_usage(
         Some(free_plan_earliest_archive_year(Utc::now()))
     };
 
-    Ok(Json(count_usage(&column, &rows, &query.label, earliest_visible_year)))
+    Ok(Json(count_usage(&column, &rows, &query.label, &others, earliest_visible_year)))
 }
 
 #[cfg(test)]
@@ -176,10 +210,10 @@ mod tests {
             row(None, Some("フェス"), None),
             row(Some("2026-05-01"), Some("舞台"), None),
         ];
-        assert_eq!(count_usage("categories", &rows, "フェス", Some(2025)), OptionUsage { count: 3, hidden: 1 });
-        assert_eq!(count_usage("categories", &rows, "フェス", None), OptionUsage { count: 3, hidden: 0 });
-        assert_eq!(count_usage("categories", &rows, " フェス　", None).count, 3);
-        assert_eq!(count_usage("categories", &rows, "対バン", Some(2025)), OptionUsage { count: 0, hidden: 0 });
+        assert_eq!(count_usage("categories", &rows, "フェス", &[], Some(2025)), OptionUsage { count: 3, hidden: 1 });
+        assert_eq!(count_usage("categories", &rows, "フェス", &[], None), OptionUsage { count: 3, hidden: 0 });
+        assert_eq!(count_usage("categories", &rows, " フェス　", &[], None).count, 3);
+        assert_eq!(count_usage("categories", &rows, "対バン", &[], Some(2025)), OptionUsage { count: 0, hidden: 0 });
     }
 
     #[test]
@@ -187,9 +221,9 @@ mod tests {
         let mut bad_start = row(Some("2020-05-01"), Some("A"), None);
         bad_start.1 = Some("未定".to_string());
         let rows = [row(Some("2000-invalid"), Some("A"), None), bad_start];
-        assert_eq!(count_usage("categories", &rows, "A", Some(2025)), OptionUsage { count: 2, hidden: 0 });
+        assert_eq!(count_usage("categories", &rows, "A", &[], Some(2025)), OptionUsage { count: 2, hidden: 0 });
         // 宿泊の一覧は先頭4文字だけで年を判断する
-        assert_eq!(count_usage("stay_status", &rows, "A", Some(2025)).hidden, 2);
+        assert_eq!(count_usage("stay_status", &rows, "A", &[], Some(2025)).hidden, 2);
     }
 
     #[test]
@@ -200,6 +234,26 @@ mod tests {
         assert!(!refers_to("X", " X ", &["X"]));
     }
 
+    #[tokio::test]
+    async fn excludes_rows_that_point_to_another_saved_option() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        for sql in [
+            "CREATE TABLE select_options (user_id INTEGER, option_type TEXT, options_json TEXT)",
+            "CREATE TABLE stay_select_options (user_id INTEGER, option_type TEXT, options_json TEXT)",
+            r#"INSERT INTO select_options VALUES (1, 'categories', '[{"label":"X"},{"label":" X "}]'), (2, 'categories', '[{"label":"Y"}]')"#,
+            r#"INSERT INTO stay_select_options VALUES (1, 'STATUS', '[{"label":"Keep"},{"label":"Done"}]')"#,
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        assert_eq!(other_labels(&pool, 1, "stay_status", "Keep").await.unwrap(), ["Done"]);
+        assert!(other_labels(&pool, 1, "areas", "X").await.unwrap().is_empty());
+        let others = other_labels(&pool, 1, "categories", " X ").await.unwrap();
+        assert_eq!(others, ["X"]);
+        let rows = [row(None, Some("X"), None)];
+        assert_eq!(count_usage("categories", &rows, " X ", &["X"], None).count, 0);
+        assert_eq!(count_usage("categories", &rows, " X ", &[], None).count, 1);
+    }
+
     #[test]
     fn counts_lineup_and_target_once_per_row_without_partial_match() {
         let rows = [
@@ -207,7 +261,7 @@ mod tests {
             row(None, None, Some("AB")),
             row(None, Some("B"), None),
         ];
-        assert_eq!(count_usage("categories", &rows, "A", None).count, 1);
-        assert_eq!(count_usage("categories", &rows, "B", None).count, 2);
+        assert_eq!(count_usage("categories", &rows, "A", &[], None).count, 1);
+        assert_eq!(count_usage("categories", &rows, "B", &[], None).count, 2);
     }
 }

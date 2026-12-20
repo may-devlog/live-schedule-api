@@ -41,7 +41,7 @@ pub struct OptionList {
     pub option_type: String,       // categories, STATUS など
     pub options: Vec<Value>,       // 保存する一覧
     pub sort_order: Option<String>, // Noneなら保存済みの設定のまま（宿泊には保存先が無い）
-    // 画面が変更前に持っていた一覧。Noneは、これを送らない古いアプリからの保存で、確認せずに上書きする
+    // 画面が変更前に持っていた一覧。Noneは、これを送らない古いアプリからの保存で、一覧の照合はしない
     pub previous: Option<Vec<Value>>,
 }
 
@@ -104,17 +104,19 @@ pub async fn write(conn: &mut SqliteConnection, user_id: i64, mut list: OptionLi
         if exists && !is_same_list(&saved, previous) {
             return Err(StoreError::Changed);
         }
-        // 一覧が未保存（画面がデフォルトを表示していた場合）でも、消す選択肢の使用状況は確認する
-        let kept = labels(&list.options);
-        let dropped: Vec<&str> = labels(previous).into_iter().filter(|l| !kept.contains(l)).collect();
-        let column = if list.stay {
-            format!("stay_{}", list.option_type.to_lowercase())
-        } else {
-            list.option_type.clone()
-        };
-        if !dropped.is_empty() && option_usage::any_in_use(&mut *conn, user_id, &column, &dropped, &kept).await? {
-            return Err(StoreError::InUse);
-        }
+    }
+    // 使用中の選択肢は、古いアプリからの保存でも消させない
+    // 一覧が未保存（画面がデフォルトを表示していた場合）なら、画面が持っていた一覧を基準にする
+    let before = list.previous.as_deref().unwrap_or(&saved);
+    let kept = labels(&list.options);
+    let dropped: Vec<&str> = labels(before).into_iter().filter(|l| !kept.contains(l)).collect();
+    let column = if list.stay {
+        format!("stay_{}", list.option_type.to_lowercase())
+    } else {
+        list.option_type.clone()
+    };
+    if !dropped.is_empty() && option_usage::any_in_use(&mut *conn, user_id, &column, &dropped, &kept).await? {
+        return Err(StoreError::InUse);
     }
     if matches!((list.stay, list.option_type.as_str()), (false, "statuses") | (true, "STATUS")) {
         status_group::keep_saved_groups(&mut list.options, &saved);
@@ -212,8 +214,11 @@ mod tests {
         // 未使用のBは消せる。並び順の設定は維持する
         save(&pool, 1, list(false, "categories", &["A", "C"], Some(&["B", "A"]))).await.unwrap();
         assert_eq!(saved(categories).await, r#"[{"label":"A"},{"label":"C"}]kana"#);
-        // previousを送らない古いアプリは従来どおり上書きでき、枠は補われる
-        save(&pool, 1, list(false, "categories", &["D"], None)).await.unwrap();
+        // previousを送らない古いアプリは一覧を照合せずに保存でき、枠は補われる。使用中の選択肢は消せない
+        let used = save(&pool, 1, list(false, "categories", &["D"], None)).await;
+        assert!(matches!(used, Err(StoreError::InUse)));
+        save(&pool, 1, list(false, "categories", &["A", "D"], None)).await.unwrap();
+        assert_eq!(saved(categories).await, r#"[{"label":"A"},{"label":"D"}]kana"#);
         save(&pool, 1, list(true, "STATUS", &["中止", "Keep"], None)).await.unwrap();
         assert_eq!(
             saved("SELECT options_json FROM stay_select_options").await,

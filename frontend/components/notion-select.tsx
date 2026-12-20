@@ -411,8 +411,15 @@ export function NotionSelect({
       const updated = updatedOptions.find((opt) => opt.label === newLabel);
       const toCanceled = updated?.group === "canceled";
       // 変更後の名前が一覧に無くても、登録済みのデータで使われていることがあるため、両方の名前を調べる
-      for (const usedLabel of new Set([oldLabel, newLabel])) {
-        if (!(await confirmCanceled(usedLabel, toCanceled))) return;
+      // 空白だけが違う値も変更の対象になるため、空白を除いた名前も調べる
+      for (const usedLabel of new Set([oldLabel, newLabel, oldLabel.trim()])) {
+        // 別の選択肢と完全に一致する値や、名前を変えない場合の値は、変更後の一覧から判断する
+        const isEdited =
+          usedLabel === oldLabel ||
+          usedLabel === newLabel ||
+          (newLabel !== oldLabel && !options.some((opt) => opt.label === usedLabel));
+        const after = isEdited ? toCanceled : isCanceledLabel(usedLabel, updatedOptions, statusKind);
+        if (!(await confirmCanceled(usedLabel, after))) return;
       }
     }
 

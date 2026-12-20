@@ -103,9 +103,13 @@ export function NotionMultiSelect({
     .map((label) => tempOptions.find((opt) => opt.label === label))
     .filter((opt): opt is SelectOption => opt !== undefined);
 
+  // 名前の変更だけを保存したとき、まだ決定していない他の編集を残した一覧
+  const unsavedOptions = useRef<SelectOption[] | null>(null);
   useEffect(() => {
-    setTempOptions(options);
-    setDisplayedOptions(options);
+    const next = unsavedOptions.current ?? options;
+    unsavedOptions.current = null;
+    setTempOptions(next);
+    setDisplayedOptions(next);
   }, [options]);
 
   // 並び順の設定を読み込む（optionTypeまたはoptionsが変更されたときに再読み込み）
@@ -205,37 +209,44 @@ export function NotionMultiSelect({
     }
     const updatedOptions = editOption(tempOptions, oldLabel, newLabel, newOptionColor);
 
-    if (newLabel === oldLabel) {
-      // 色だけの変更。モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
+    // 選択されていた場合は選択も更新（まとめた結果の重複は除く）
+    const renameIn = (current: string | null) =>
+      joinValues([...new Set(splitValues(current).map((v) => (v === oldLabel ? newLabel : v)))]);
+    const renameSelected = () => {
+      if (splitValues(latest.current.value).includes(oldLabel)) {
+        onValueChange(renameIn(latest.current.value));
+      }
+    };
+
+    if (newLabel === oldLabel || !options.some((opt) => opt.label === oldLabel)) {
+      // 色だけの変更か、まだ保存していない選択肢の変更
+      // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
       setTempOptions(updatedOptions);
+      renameSelected();
     } else {
       // 名前が変わる場合は、登録済みのデータも合わせてその場で変更する
+      // まだ決定していない他の追加や削除は一緒に保存しないよう、保存済みの一覧を元にする
+      const opened = openCount.current;
+      const savedOptions = editOption(options, oldLabel, newLabel, newOptionColor);
       setIsRenaming(true);
       const renamed = await renameOption({
         column: "TARGETS",
         from: oldLabel,
         to: newLabel,
-        options: updatedOptions,
+        options: savedOptions,
         previous: options,
-        isMerge: tempOptions.some((opt) => opt.label === newLabel),
+        isMerge: options.some((opt) => opt.label === newLabel),
       });
       setIsRenaming(false);
       if (!renamed) return;
 
       // データは変更済みのため、「キャンセル」で一覧だけ元に戻らないよう親にも反映する
-      setTempOptions(updatedOptions);
-      await onOptionsChange(updatedOptions, true);
+      const isOpen = latest.current.showModal && openCount.current === opened;
+      if (isOpen && tempOptions !== options) unsavedOptions.current = updatedOptions;
+      await onOptionsChange(savedOptions, true);
       onOptionRenamed?.(oldLabel, newLabel);
-
-      // 選択されていた場合は選択も更新（まとめた結果の重複は除く）
-      const renameIn = (current: string | null) =>
-        joinValues([...new Set(splitValues(current).map((v) => (v === oldLabel ? newLabel : v)))]);
       valueAtOpen.current = renameIn(valueAtOpen.current);
-      if (splitValues(latest.current.value).includes(oldLabel)) {
-        latest.current.value = renameIn(latest.current.value);
-        onValueChange(latest.current.value);
-      }
-      dropSavedDeletions(updatedOptions); // 保存前の削除も一緒に保存されている
+      renameSelected();
     }
 
     setEditingLabel(null);
