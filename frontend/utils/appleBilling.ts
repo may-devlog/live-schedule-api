@@ -42,6 +42,8 @@ async function billingRequest(path: string, body?: object) {
         throw new Error('契約中または支払い確認中の購読があります。');
       case 'apple_trial_check_unavailable':
         throw new Error('無料トライアルの利用状況を確認できませんでした。iOSを最新にしてお試しいただくか、Webからご登録ください。');
+      case 'trial_status_changed':
+        throw new Error('無料トライアルの利用状況が変わりました。表示内容を確認して、もう一度お試しください。');
       case 'apple_purchase_start_unavailable':
         throw new Error('購入手続きを開始できませんでした。登録ボタンからもう一度お試しください。');
       case 'apple_purchase_cancel_unconfirmed':
@@ -61,10 +63,11 @@ async function billingRequest(path: string, body?: object) {
   return data;
 }
 
-export async function prepareApplePurchase(): Promise<{ productId: string; appAccountToken: string; launchId: string; trialUsed: boolean; introOfferJws: string | null }> {
+// expectedTrialUsedは画面の案内の前提。サーバーと違えば、購入枠を解放してエラーになる
+export async function prepareApplePurchase(expectedTrialUsed: boolean | null): Promise<{ productId: string; appAccountToken: string; launchId: string; introOfferJws: string | null }> {
   // トライアル利用済みのアカウントでは、Apple側の無料期間を適用しないための署名に使われる
   const appTransactionId = await appleBilling?.appTransactionId() ?? null;
-  return billingRequest('/billing/apple/prepare', { appTransactionId });
+  return billingRequest('/billing/apple/prepare', { appTransactionId, expectedTrialUsed });
 }
 
 export async function startApplePurchase(appAccountToken: string, newLaunchId: string) {

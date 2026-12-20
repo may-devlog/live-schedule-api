@@ -281,11 +281,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
           throw first.status === 'rejected' ? first.reason : new Error('購入情報を復元できませんでした。');
         }
       } else {
-        const { productId, appAccountToken, launchId, trialUsed: serverTrialUsed, introOfferJws } = await prepareApplePurchase();
-        if (applePrice?.trialAvailable && serverTrialUsed !== trialUsed) {
-          await fetchPlanStatus();
-          throw new Error('無料トライアルの利用状況が変わりました。表示内容を確認して、もう一度お試しください。');
-        }
+        const { productId, appAccountToken, launchId, introOfferJws } = await prepareApplePurchase(applePrice?.trialAvailable ? trialUsed : null);
         await startApplePurchase(appAccountToken, launchId);
         const purchase = await appleBilling.purchase(productId, appAccountToken, introOfferJws);
         if (purchase.state === 'cancelled' || purchase.state === 'not_started') {
@@ -301,6 +297,7 @@ export function AccountMenu({ visible, onClose, avatarDataUrl, onAvatarChange, d
         }
       }
     } catch (error) {
+      void fetchPlanStatus().catch(() => {});
       if (error instanceof ApplePurchaseNeedsSupport) {
         Alert.alert('Appleの購入状況を確認してください', error.message, [
           { text: '閉じる', style: 'cancel' },

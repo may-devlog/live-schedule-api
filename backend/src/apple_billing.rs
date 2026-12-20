@@ -107,6 +107,7 @@ struct Transaction {
     bundle_id: String,
     product_id: String,
     environment: Environment,
+    transaction_id: String,
     original_transaction_id: String,
     app_account_token: Option<String>,
     expires_date: i64,
@@ -135,11 +136,11 @@ struct Subscription {
     requested_at: DateTime<Utc>,
 }
 
-async fn apple_subscription(
+async fn apple_get(
     config: &AppleConfig,
     environment: Environment,
-    original_id: &str,
-) -> Result<Option<Subscription>, ApiError> {
+    path: &str,
+) -> Result<Option<Value>, ApiError> {
     static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
     let http = HTTP.get_or_init(|| {
         reqwest::Client::builder()
@@ -149,13 +150,13 @@ async fn apple_subscription(
     });
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(config.key_id.clone());
-    let requested_at = Utc::now();
+    let now = Utc::now();
     let jwt = encode(
         &header,
         &json!({
             "iss": config.issuer_id,
-            "iat": requested_at.timestamp(),
-            "exp": requested_at.timestamp() + 300,
+            "iat": now.timestamp(),
+            "exp": now.timestamp() + 300,
             "aud": "appstoreconnect-v1",
             "bid": config.bundle_id,
         }),
@@ -165,10 +166,7 @@ async fn apple_subscription(
 
     // Only data read from Apple's authenticated HTTPS API may update access.
     let response = http
-        .get(format!(
-            "https://{}/inApps/v1/subscriptions/{original_id}",
-            environment.host()
-        ))
+        .get(format!("https://{}/inApps/{path}", environment.host()))
         .bearer_auth(jwt)
         .timeout(Duration::from_secs(12))
         .send()
@@ -177,12 +175,25 @@ async fn apple_subscription(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    let body: Value = response
+    response
         .error_for_status()
         .map_err(upstream_error)?
         .json()
         .await
-        .map_err(upstream_error)?;
+        .map(Some)
+        .map_err(upstream_error)
+}
+
+async fn apple_subscription(
+    config: &AppleConfig,
+    environment: Environment,
+    original_id: &str,
+) -> Result<Option<Subscription>, ApiError> {
+    let requested_at = Utc::now();
+    let path = format!("v1/subscriptions/{original_id}");
+    let Some(body) = apple_get(config, environment, &path).await? else {
+        return Ok(None);
+    };
     let groups = body["data"]
         .as_array()
         .ok_or_else(|| upstream_error("missing subscription data"))?;
@@ -248,6 +259,8 @@ pub(super) struct Purchase {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Prepare {
     app_transaction_id: Option<String>,
+    // What the app showed, when the trial mattered to what it offered.
+    expected_trial_used: Option<bool>,
 }
 
 // Set this once the introductory offer exists in App Store Connect.
@@ -303,22 +316,41 @@ pub(super) async fn prepare(
 ) -> Result<Json<Value>, ApiError> {
     let config = AppleConfig::get()?;
     let user_id = user.user_id as i64;
-    let trial_used = billing_attempts::trial_used(&pool, user_id).await?;
-    let intro_offer_jws = if trial_used && intro_offer_enabled() {
-        let id = body
-            .and_then(|Json(body)| body.app_transaction_id)
-            .filter(|id| valid_id(id))
-            .ok_or_else(|| error(StatusCode::CONFLICT, "apple_trial_check_unavailable"))?;
-        Some(block_intro_offer(config, &id)?)
-    } else {
-        None
-    };
     let token = billing_attempts::attempt_id();
     let token = billing_attempts::acquire(&pool, user_id, "apple", &token, None).await?;
-    Ok(Json(
-        json!({"productId": config.product_id, "appAccountToken": token, "launchId": billing_attempts::attempt_id(),
-            "trialUsed": trial_used, "introOfferJws": intro_offer_jws}),
-    ))
+    // Read the trial state only while holding the reservation, so that a trial
+    // started through another provider in between cannot be missed.
+    match prepare_trial(config, &pool, user_id, body.map(|Json(body)| body)).await {
+        Ok((trial_used, intro_offer_jws)) => Ok(Json(
+            json!({"productId": config.product_id, "appAccountToken": token, "launchId": billing_attempts::attempt_id(),
+                "trialUsed": trial_used, "introOfferJws": intro_offer_jws}),
+        )),
+        Err(err) => {
+            let _ = billing_attempts::release_prepared_apple(&pool, user_id, &token).await;
+            Err(err)
+        }
+    }
+}
+
+async fn prepare_trial(
+    config: &AppleConfig,
+    pool: &Db,
+    user_id: i64,
+    body: Option<Prepare>,
+) -> Result<(bool, Option<String>), ApiError> {
+    let trial_used = billing_attempts::trial_used(pool, user_id).await?;
+    let expected = body.as_ref().and_then(|body| body.expected_trial_used);
+    if expected.is_some_and(|expected| expected != trial_used) {
+        return Err(error(StatusCode::CONFLICT, "trial_status_changed"));
+    }
+    if !trial_used || !intro_offer_enabled() {
+        return Ok((trial_used, None));
+    }
+    let id = body
+        .and_then(|body| body.app_transaction_id)
+        .filter(|id| valid_id(id))
+        .ok_or_else(|| error(StatusCode::CONFLICT, "apple_trial_check_unavailable"))?;
+    Ok((trial_used, Some(block_intro_offer(config, &id)?)))
 }
 
 #[derive(Deserialize)]
@@ -410,6 +442,7 @@ pub(super) async fn sync_purchase(
             "apple_purchase_account_mismatch",
         ));
     }
+    record_past_trial(config, &pool, user_id, &subscription.transaction).await?;
     save_subscription(&pool, user_id, &subscription).await?;
     Ok(Json(json!({"synced": true})))
 }
@@ -430,6 +463,61 @@ async fn owner_for_transaction(
         .fetch_optional(pool)
         .await
         .map_err(database_error)
+}
+
+// The subscription API returns only the latest transaction. When GenBGT first sees a
+// subscription after its trial already renewed, read the trial from the history.
+async fn record_past_trial(
+    config: &AppleConfig,
+    pool: &Db,
+    user_id: i64,
+    transaction: &Transaction,
+) -> Result<(), ApiError> {
+    if transaction.is_trial()
+        || transaction.transaction_id == transaction.original_transaction_id
+        || billing_attempts::trial_used(pool, user_id).await?
+    {
+        return Ok(());
+    }
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM subscriptions
+         WHERE user_id = ? AND provider = 'apple' AND provider_subscription_id = ?)",
+    )
+    .bind(user_id)
+    .bind(subscription_key(
+        transaction.environment,
+        &transaction.original_transaction_id,
+    ))
+    .fetch_one(pool)
+    .await
+    .map_err(database_error)?;
+    if known {
+        return Ok(());
+    }
+    // The trial is always the first purchase, so the first page is enough.
+    let path = format!(
+        "v2/history/{}?sort=ASCENDING&productId={}",
+        transaction.original_transaction_id,
+        urlencoding::encode(&config.product_id)
+    );
+    let history = apple_get(config, transaction.environment, &path)
+        .await?
+        .ok_or_else(|| upstream_error("missing transaction history"))?;
+    for past in history["signedTransactions"]
+        .as_array()
+        .ok_or_else(|| upstream_error("missing transaction history"))?
+        .iter()
+        .filter_map(|jws| jws.as_str().and_then(payload::<Transaction>))
+        .filter(Transaction::is_trial)
+    {
+        // Another GenBGT account may have used the trial on the same Apple Account.
+        if owner_for_transaction(pool, &past).await? == Some(user_id) {
+            return billing_attempts::mark_trial_used(pool, user_id)
+                .await
+                .map_err(database_error);
+        }
+    }
+    Ok(())
 }
 
 async fn save_subscription(
@@ -529,6 +617,7 @@ pub(super) async fn notification(
         .await?
         .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "apple_purchase_not_found"))?;
     if owner_for_transaction(&pool, &subscription.transaction).await? == Some(user_id) {
+        record_past_trial(config, &pool, user_id, &subscription.transaction).await?;
         save_subscription(&pool, user_id, &subscription).await?;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -690,6 +779,7 @@ mod tests {
                 bundle_id: "com.genbgt.app".into(),
                 product_id: "test.monthly".into(),
                 environment: Environment::Production,
+                transaction_id: "1001".into(),
                 original_transaction_id: "1001".into(),
                 app_account_token: Some(token.to_uppercase()),
                 expires_date: 0,

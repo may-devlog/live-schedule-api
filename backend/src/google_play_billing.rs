@@ -101,10 +101,18 @@ pub(super) async fn prepare(
     let attempt = billing_attempts::attempt_id();
     let attempt_id =
         billing_attempts::acquire(&pool, user_id, "google_play", &attempt, None).await?;
+    let trial_used = match billing_attempts::trial_used(&pool, user_id).await {
+        Ok(used) => used,
+        Err(err) => {
+            let _ =
+                billing_attempts::release_attempt(&pool, user_id, "google_play", &attempt_id).await;
+            return Err(err);
+        }
+    };
     Ok(Json(json!({
         "productId": config.product,
         // The app must pick the base plan without the trial offer when this is true.
-        "trialUsed": billing_attempts::trial_used(&pool, user_id).await?,
+        "trialUsed": trial_used,
         "accountId": config.account_id(user_id),
         "attemptId": attempt_id,
     })))
