@@ -9,7 +9,7 @@ Thank you for reviewing GenBGT. We tested the submitted build on a physical iPad
 
 1. Screen recording
 
-A physical-device recording is attached in the App Review Information section. It starts after signing in with the demo account and shows the calendar, viewing and editing a sample schedule, transportation and accommodation, the yearly archive, notification settings, starting the free trial and restoring the purchase, Premium sharing and location masking, and the account-deletion screen. The demo account was returned to the free plan after recording.
+A physical-device recording is attached in the App Review Information section. It starts after signing in with the demo account and shows the calendar, editing the sample schedule, reordering options by dragging, starting the free trial and restoring the purchase, the trial status with the Premium sharing and location-masking items, and the account-deletion screen. The demo account was returned to the free plan after recording.
 
 2. Purpose and value
 
@@ -20,7 +20,7 @@ GenBGT is a personal organizer for people who attend concerts and live events in
 - Please sign in with the demo credentials in the sign-in fields. The app includes a registration screen, but new registrations are paused until the public release.
 - The demo account is verified, on the free plan, and contains a private sample schedule "GenBGT Sample Live" (March 20, 2027).
 - On Home, open it from the calendar or the "NEXT LIVE" card. The detail screen shows date, venue, transportation, accommodation, and expenses.
-- Use the create/edit controls to add or update schedules. Open Archive to review schedules by year.
+- Use the create/edit controls to add or update schedules. New in this build: options such as categories can be reordered by dragging in the option editor. Open Archive to review schedules by year.
 
 4. In-app purchase (GenBGT Premium, auto-renewable monthly subscription)
 
@@ -29,7 +29,7 @@ GenBGT is a personal organizer for people who attend concerts and live events in
 - The trial is limited to once per GenBGT account across iOS, Android, and web. If it was already used, the button shows "月額 (price) で登録する" and the regular price applies from the start.
 - "購入を復元" (restore purchases) and "Appleの購読を管理する" (manage or cancel) are in the same menu. "プレミアムの機能を見る" lists the Premium features.
 - Premium enables a shareable web URL for the user's own schedules (Account menu > "共有化") and masking of departure/arrival locations ("出発地・到着地マスク設定").
-- In the sandbox, the app may show the price in another currency than the purchase sheet. Both come from App Store Connect.
+- In the sandbox, the app may show the price in another currency than the purchase sheet, and the shortened trial makes the renewal date shown in the app the same day. Prices come from App Store Connect.
 - Users who subscribed on our separate website can use the same account. The iOS app does not link to or encourage external purchases.
 
 5. Sharing
