@@ -3777,10 +3777,14 @@ async fn get_plan_status(
     .bind(user.user_id as i64)
     .fetch_optional(&pool)
     .await
-    .unwrap_or_else(|e| {
+    .map_err(|e| {
+        // 「トライアルなし」と返すと、無料期間中の人に支払い済みと案内してしまう
         eprintln!("[GetPlanStatus] Failed to load trial: {}", e);
-        None
-    });
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse { error: "Database error".to_string() }),
+        )
+    })?;
 
     Ok(Json(serde_json::json!({
         "plan": plan,
@@ -3870,8 +3874,9 @@ async fn stripe_api_delete(path: &str) -> Result<serde_json::Value, String> {
     Ok(body)
 }
 
-// 無料トライアルの日数（今日から1か月後まで）。月によって28〜31日になる
+// 無料トライアルの日数（日本時間の今日から1か月後まで）。月によって28〜31日になる
 fn stripe_trial_days(now: DateTime<Utc>) -> i64 {
+    let now = now.with_timezone(&chrono::FixedOffset::east_opt(9 * 60 * 60).expect("valid JST offset"));
     now.checked_add_months(chrono::Months::new(1))
         .map_or(30, |end| (end - now).num_days())
 }
@@ -4104,7 +4109,7 @@ fn verify_stripe_signature(payload: &[u8], signature_header: &str, secret: &str)
 }
 
 // ユーザーを有料プランに昇格する。既にpremiumの場合はpremium_started_atを上書きしない
-async fn grant_premium_access(pool: &Pool<Sqlite>, user_id: i64, now: &str) -> Result<(), sqlx::Error> {
+async fn grant_premium_access(executor: &mut sqlx::SqliteConnection, user_id: i64, now: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"
         UPDATE users
@@ -4117,20 +4122,23 @@ async fn grant_premium_access(pool: &Pool<Sqlite>, user_id: i64, now: &str) -> R
     .bind(now)
     .bind(now)
     .bind(user_id)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(())
 }
 
-// ユーザーを無料プランに戻す
-// 注意: 現時点ではStripeのみ対応のため単純にfreeへ戻すが、将来Google Play/Apple等の
-// 複数プロバイダに対応する際は、他プロバイダの有効なサブスクリプションが残っていないか
-// 確認してからdowngradeする必要がある
-async fn revoke_premium_access(pool: &Pool<Sqlite>, user_id: i64, now: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE users SET plan = 'free', updated_at = ? WHERE id = ?")
+// 終了したStripeの契約について、ユーザーを無料プランに戻す。
+// 通知は順不同で届くため、ほかに続いているStripeの契約があれば変更しない
+async fn revoke_premium_access(executor: &mut sqlx::SqliteConnection, user_id: i64, subscription_id: &str, now: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE users SET plan = 'free', updated_at = ? WHERE id = ? AND NOT EXISTS (
+             SELECT 1 FROM subscriptions WHERE user_id = users.id AND provider = 'stripe'
+                 AND provider_subscription_id <> ? AND status IN ('active', 'trialing', 'past_due'))"
+    )
         .bind(now)
         .bind(user_id)
-        .execute(pool)
+        .bind(subscription_id)
+        .execute(executor)
         .await?;
     Ok(())
 }
@@ -4152,10 +4160,8 @@ async fn handle_checkout_session_completed(pool: &Pool<Sqlite>, session: &serde_
 
     let now = Utc::now().to_rfc3339();
     let is_trial = session["metadata"]["trial"].as_str() == Some("1");
-    if is_trial {
-        billing_attempts::mark_trial_used(pool, user_id).await?;
-    }
-    sqlx::query(
+    let mut tx = pool.begin().await?;
+    let status: String = sqlx::query_scalar(
         r#"
         INSERT INTO subscriptions (user_id, provider, provider_customer_id, provider_subscription_id, status, is_trial, created_at, updated_at)
         VALUES (?, 'stripe', ?, ?, ?, ?, ?, ?)
@@ -4163,6 +4169,7 @@ async fn handle_checkout_session_completed(pool: &Pool<Sqlite>, session: &serde_
             user_id = excluded.user_id,
             provider_customer_id = excluded.provider_customer_id,
             updated_at = excluded.updated_at
+        RETURNING status
         "#
     )
     .bind(user_id)
@@ -4172,25 +4179,41 @@ async fn handle_checkout_session_completed(pool: &Pool<Sqlite>, session: &serde_
     .bind(is_trial)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .fetch_one(&mut *tx)
     .await?;
-
-    grant_premium_access(pool, user_id, &now).await?;
+    if is_trial {
+        billing_attempts::mark_trial_used(&mut *tx, user_id).await?;
+    }
+    // 契約の終了が先に届いていた場合は、遅れて届いた完了通知で権限を復活させない
+    if !matches!(status.as_str(), "canceled" | "unpaid" | "incomplete_expired") {
+        grant_premium_access(&mut tx, user_id, &now).await?;
+    }
+    tx.commit().await?;
     if let Some(session_id) = session["id"].as_str() {
         billing_attempts::finish_checkout(pool, session_id).await?;
     }
     Ok(())
 }
 
-// customer.subscription.created/updatedを処理: ステータス・期間終了日時を反映し、users.planを同期する
-async fn handle_subscription_updated(pool: &Pool<Sqlite>, subscription: &serde_json::Value) {
-    let Some(subscription_id) = subscription["id"].as_str() else { return };
-    let Some(customer_id) = subscription["customer"].as_str() else { return };
+// customer.subscription.created/updatedを処理: ステータス・期間終了日時を反映し、users.planを同期する。
+// 失敗はStripeに再送してもらえるよう、呼び出し元に返す
+async fn handle_subscription_updated(pool: &Pool<Sqlite>, subscription: &serde_json::Value) -> Result<(), sqlx::Error> {
     let status = subscription["status"].as_str().unwrap_or("unknown");
+    save_stripe_subscription(pool, subscription, status).await
+}
+
+// customer.subscription.deletedを処理: 状態をcanceledにし、有料プランへのアクセスを外す
+async fn handle_subscription_deleted(pool: &Pool<Sqlite>, subscription: &serde_json::Value) -> Result<(), sqlx::Error> {
+    save_stripe_subscription(pool, subscription, "canceled").await
+}
+
+async fn save_stripe_subscription(pool: &Pool<Sqlite>, subscription: &serde_json::Value, status: &str) -> Result<(), sqlx::Error> {
+    let Some(subscription_id) = subscription["id"].as_str() else { return Ok(()) };
+    let Some(customer_id) = subscription["customer"].as_str() else { return Ok(()) };
     let is_trial = status == "trialing";
     // 新しいAPIバージョンでは、解約予定がcancel_atに、期間終了日時がitems側に入る
-    let cancel_at_period_end = (subscription["cancel_at_period_end"].as_bool().unwrap_or(false)
-        || subscription["cancel_at"].is_i64()) as i32;
+    let cancel_at_period_end = subscription["cancel_at_period_end"].as_bool().unwrap_or(false)
+        || subscription["cancel_at"].is_i64();
     let current_period_end = subscription["current_period_end"]
         .as_i64()
         .or_else(|| subscription["items"]["data"][0]["current_period_end"].as_i64())
@@ -4198,151 +4221,69 @@ async fn handle_subscription_updated(pool: &Pool<Sqlite>, subscription: &serde_j
         .and_then(|ts| Utc.timestamp_opt(ts, 0).single())
         .map(|dt| dt.to_rfc3339());
 
-    let now = Utc::now().to_rfc3339();
+    // 保存済みの契約になければ、Checkout作成時に付けたuser_id、同一顧客の既存レコードの順に補完する
+    let metadata_user_id = subscription["metadata"]["user_id"].as_str().and_then(|id| id.parse::<i64>().ok());
+    let user_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM users WHERE id = COALESCE(
+            (SELECT user_id FROM subscriptions WHERE provider = 'stripe' AND provider_subscription_id = ?), ?,
+            (SELECT user_id FROM subscriptions WHERE provider = 'stripe' AND provider_customer_id = ? ORDER BY id DESC LIMIT 1))"
+    )
+    .bind(subscription_id)
+    .bind(metadata_user_id)
+    .bind(customer_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(user_id) = user_id else {
+        eprintln!(
+            "[StripeWebhook] Cannot resolve user for subscription {} (customer {}), skipping",
+            subscription_id, customer_id
+        );
+        return Ok(());
+    };
 
-    let update_result = sqlx::query(
+    let now = Utc::now().to_rfc3339();
+    let mut tx = pool.begin().await?;
+    // Stripeの契約はcanceledになると元に戻らないため、遅れて届いた古い通知では上書きしない
+    let saved = sqlx::query(
         r#"
-        UPDATE subscriptions
-        SET status = ?, current_period_end = ?, cancel_at_period_end = ?, is_trial = ?, provider_customer_id = ?, updated_at = ?
-        WHERE provider = 'stripe' AND provider_subscription_id = ?
+        INSERT INTO subscriptions (user_id, provider, provider_customer_id, provider_subscription_id, status, current_period_end, cancel_at_period_end, is_trial, created_at, updated_at)
+        VALUES (?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, provider_subscription_id) DO UPDATE SET
+            provider_customer_id = excluded.provider_customer_id,
+            status = excluded.status, current_period_end = excluded.current_period_end,
+            cancel_at_period_end = excluded.cancel_at_period_end, is_trial = excluded.is_trial,
+            updated_at = excluded.updated_at
+        WHERE subscriptions.status <> 'canceled' OR excluded.status = 'canceled'
         "#
     )
+    .bind(user_id)
+    .bind(customer_id)
+    .bind(subscription_id)
     .bind(status)
     .bind(&current_period_end)
     .bind(cancel_at_period_end)
     .bind(is_trial)
-    .bind(customer_id)
     .bind(&now)
-    .bind(subscription_id)
-    .execute(pool)
-    .await;
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() > 0;
 
-    let rows_affected = match update_result {
-        Ok(r) => r.rows_affected(),
-        Err(e) => {
-            eprintln!("[StripeWebhook] Failed to update subscription: {}", e);
-            return;
-        }
-    };
-
-    let user_id: Option<i64> = if rows_affected > 0 {
-        sqlx::query_scalar(
-            "SELECT user_id FROM subscriptions WHERE provider = 'stripe' AND provider_subscription_id = ?"
-        )
-        .bind(subscription_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-    } else {
-        // checkout.session.completedより先にこのイベントが届いた場合は、Checkout作成時に付けたuser_id、
-        // なければ同一顧客の既存レコードからuser_idを補完する
-        let metadata_user_id = subscription["metadata"]["user_id"].as_str().and_then(|id| id.parse::<i64>().ok());
-        let existing_user_id: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM users WHERE id = COALESCE(?,
-                (SELECT user_id FROM subscriptions WHERE provider = 'stripe' AND provider_customer_id = ? ORDER BY id DESC LIMIT 1))"
-        )
-        .bind(metadata_user_id)
-        .bind(customer_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten();
-
-        let Some(resolved_user_id) = existing_user_id else {
-            eprintln!(
-                "[StripeWebhook] Cannot resolve user for subscription {} (customer {}), skipping",
-                subscription_id, customer_id
-            );
-            return;
-        };
-
-        let insert_result = sqlx::query(
-            r#"
-            INSERT INTO subscriptions (user_id, provider, provider_customer_id, provider_subscription_id, status, current_period_end, cancel_at_period_end, is_trial, created_at, updated_at)
-            VALUES (?, 'stripe', ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(provider, provider_subscription_id) DO UPDATE SET
-                status = excluded.status, current_period_end = excluded.current_period_end,
-                cancel_at_period_end = excluded.cancel_at_period_end, is_trial = excluded.is_trial,
-                updated_at = excluded.updated_at
-            "#
-        )
-        .bind(resolved_user_id)
-        .bind(customer_id)
-        .bind(subscription_id)
-        .bind(status)
-        .bind(&current_period_end)
-        .bind(cancel_at_period_end)
-        .bind(is_trial)
-        .bind(&now)
-        .bind(&now)
-        .execute(pool)
-        .await;
-
-        if let Err(e) = insert_result {
-            eprintln!("[StripeWebhook] Failed to insert subscription: {}", e);
-            return;
-        }
-
-        Some(resolved_user_id)
-    };
-
-    let Some(user_id) = user_id else { return };
-
-    if is_trial {
-        if let Err(e) = billing_attempts::mark_trial_used(pool, user_id).await {
-            eprintln!("[StripeWebhook] Failed to record trial use: {}", e);
-        }
+    // trial_endは有料に切り替わった後も残るので、トライアル中の通知を逃していても記録できる
+    if is_trial || subscription["trial_end"].is_i64() {
+        billing_attempts::mark_trial_used(&mut *tx, user_id).await?;
     }
-
-    match status {
-        "active" | "trialing" => {
-            if let Err(e) = grant_premium_access(pool, user_id, &now).await {
-                eprintln!("[StripeWebhook] Failed to grant premium access: {}", e);
+    if saved {
+        match status {
+            "active" | "trialing" => grant_premium_access(&mut tx, user_id, &now).await?,
+            "canceled" | "unpaid" | "incomplete_expired" => {
+                revoke_premium_access(&mut tx, user_id, subscription_id, &now).await?
             }
-        }
-        "canceled" | "unpaid" | "incomplete_expired" => {
-            if let Err(e) = revoke_premium_access(pool, user_id, &now).await {
-                eprintln!("[StripeWebhook] Failed to revoke premium access: {}", e);
-            }
-        }
-        _ => {
             // past_due/incomplete等は支払いリトライ中の猶予期間のため、planを変更しない
+            _ => {}
         }
     }
-}
-
-// customer.subscription.deletedを処理: 状態をcanceledにし、有料プランへのアクセスを外す
-async fn handle_subscription_deleted(pool: &Pool<Sqlite>, subscription: &serde_json::Value) {
-    let Some(subscription_id) = subscription["id"].as_str() else { return };
-    let now = Utc::now().to_rfc3339();
-
-    if let Err(e) = sqlx::query(
-        "UPDATE subscriptions SET status = 'canceled', is_trial = 0, updated_at = ? WHERE provider = 'stripe' AND provider_subscription_id = ?"
-    )
-    .bind(&now)
-    .bind(subscription_id)
-    .execute(pool)
-    .await
-    {
-        eprintln!("[StripeWebhook] Failed to mark subscription canceled: {}", e);
-        return;
-    }
-
-    let user_id: Option<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM subscriptions WHERE provider = 'stripe' AND provider_subscription_id = ?"
-    )
-    .bind(subscription_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-
-    let Some(user_id) = user_id else { return };
-
-    if let Err(e) = revoke_premium_access(pool, user_id, &now).await {
-        eprintln!("[StripeWebhook] Failed to revoke premium access: {}", e);
-    }
+    tx.commit().await
 }
 
 #[cfg(test)]
@@ -4386,14 +4327,14 @@ mod stripe_trial_tests {
         for subscription_first in [true, false] {
             let pool = pool().await;
             if subscription_first {
-                handle_subscription_updated(&pool, &subscription("trialing", None)).await;
+                handle_subscription_updated(&pool, &subscription("trialing", None)).await.unwrap();
                 handle_checkout_session_completed(&pool, &checkout(true)).await.unwrap();
             } else {
                 handle_checkout_session_completed(&pool, &checkout(true)).await.unwrap();
-                handle_subscription_updated(&pool, &subscription("trialing", None)).await;
+                handle_subscription_updated(&pool, &subscription("trialing", None)).await.unwrap();
             }
             assert_eq!(state(&pool).await, ("premium".into(), true, "trialing".into(), true, false, true));
-            handle_subscription_updated(&pool, &subscription("active", None)).await;
+            handle_subscription_updated(&pool, &subscription("active", None)).await.unwrap();
             assert_eq!(state(&pool).await, ("premium".into(), true, "active".into(), false, false, true));
         }
     }
@@ -4403,12 +4344,47 @@ mod stripe_trial_tests {
         let pool = pool().await;
         handle_checkout_session_completed(&pool, &checkout(true)).await.unwrap();
         let canceled = subscription("trialing", Some(Utc::now().timestamp() + 86_400));
-        handle_subscription_updated(&pool, &canceled).await;
+        handle_subscription_updated(&pool, &canceled).await.unwrap();
         assert_eq!(state(&pool).await, ("premium".into(), true, "trialing".into(), true, true, true));
-        handle_subscription_deleted(&pool, &canceled).await;
+        handle_subscription_deleted(&pool, &canceled).await.unwrap();
         assert_eq!(state(&pool).await, ("free".into(), true, "canceled".into(), false, true, true));
         let row: Option<String> = sqlx::query_scalar("SELECT trial_started_at FROM users").fetch_one(&pool).await.unwrap();
         assert!(!has_paid_access("free", row.as_deref()));
+    }
+
+    #[tokio::test]
+    async fn late_events_do_not_restore_an_ended_subscription() {
+        for row_exists in [true, false] {
+            let pool = pool().await;
+            let trial = subscription("trialing", None);
+            if row_exists {
+                handle_subscription_updated(&pool, &trial).await.unwrap();
+            }
+            handle_subscription_deleted(&pool, &trial).await.unwrap();
+            handle_checkout_session_completed(&pool, &checkout(true)).await.unwrap();
+            handle_subscription_updated(&pool, &trial).await.unwrap();
+            assert_eq!(state(&pool).await, ("free".into(), true, "canceled".into(), false, false, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn ending_an_old_subscription_keeps_a_newer_one() {
+        let pool = pool().await;
+        handle_subscription_updated(&pool, &subscription("active", None)).await.unwrap();
+        let mut old = subscription("active", None);
+        old["id"] = json!("sub_0");
+        handle_subscription_deleted(&pool, &old).await.unwrap();
+        let plan: String = sqlx::query_scalar("SELECT plan FROM users").fetch_one(&pool).await.unwrap();
+        assert_eq!(plan, "premium");
+    }
+
+    #[tokio::test]
+    async fn trial_is_recorded_from_a_paid_event_and_failures_are_returned() {
+        let pool = pool().await;
+        handle_subscription_updated(&pool, &subscription("active", None)).await.unwrap();
+        assert_eq!(state(&pool).await, ("premium".into(), true, "active".into(), false, false, true));
+        sqlx::query("DROP TABLE subscriptions").execute(&pool).await.unwrap();
+        assert!(handle_subscription_updated(&pool, &subscription("trialing", None)).await.is_err());
     }
 
     #[tokio::test]
@@ -4423,6 +4399,8 @@ mod stripe_trial_tests {
         let days = |date: &str| stripe_trial_days(date.parse().unwrap());
         assert_eq!(days("2026-12-20T00:00:00Z"), 31);
         assert_eq!(days("2027-01-31T00:00:00Z"), 28);
+        // 日本時間では3月1日0時30分なので、4月1日までの31日になる
+        assert_eq!(days("2027-02-28T15:30:00Z"), 31);
     }
 }
 
@@ -4472,9 +4450,15 @@ async fn stripe_webhook(
             }
         }
         "customer.subscription.created" | "customer.subscription.updated" => {
-            handle_subscription_updated(&pool, data).await
+            handle_subscription_updated(&pool, data).await.map_err(|err| {
+                eprintln!("[StripeWebhook] Subscription update: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?
         }
-        "customer.subscription.deleted" => handle_subscription_deleted(&pool, data).await,
+        "customer.subscription.deleted" => handle_subscription_deleted(&pool, data).await.map_err(|err| {
+            eprintln!("[StripeWebhook] Subscription deletion: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?,
         _ => {
             // その他のイベントは現時点では未対応（受信のみ確認しACKする）
         }

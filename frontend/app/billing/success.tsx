@@ -58,7 +58,7 @@ export default function BillingSuccessScreen() {
           <Text style={styles.title}>プレミアムプランへようこそ</Text>
           <Text style={styles.message}>{isTrial
             ? '無料トライアルを開始しました。終了日と解約の手続きは、アカウントメニューで確認できます。解約しない場合は、終了後に有料プランへ自動で移行します。'
-            : 'お支払いが完了し、プレミアム機能がご利用いただけるようになりました。'}</Text>
+            : 'お申し込みが完了し、プレミアム機能がご利用いただけるようになりました。'}</Text>
         </>
       )}
       {status === 'pending' && (
