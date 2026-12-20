@@ -99,7 +99,7 @@ type DragSession = {
 
 export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderItem }: ReorderListProps<T>) {
   const scroller = useContext(ScrollerContext);
-  const layouts = useRef(new Map<string, { y: number; height: number }>());
+  const heights = useRef(new Map<string, number>());
   const rowRefs = useRef(new Map<string, View>());
   const session = useRef<DragSession | null>(null);
   const [drag, setDrag] = useState<{ from: number; to: number; translate: number; height: number } | null>(null);
@@ -169,9 +169,17 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
     (key: string) => {
       const current = latest.current;
       const from = current.keys.indexOf(key);
-      const rows = current.keys.map((k) => layouts.current.get(k));
       if (!scroller || session.current || current.disabled || from === -1) return;
-      if (!rows.every((row) => row !== undefined)) return;
+      // Webでは、並び替えで位置だけが変わってもonLayoutが呼ばれない。
+      // 項目は隙間なく縦に並ぶため、位置は覚えておかず、今の並び順と高さから求める
+      const rows: DragSession["rows"] = [];
+      let y = 0;
+      for (const k of current.keys) {
+        const height = heights.current.get(k);
+        if (height === undefined) return;
+        rows.push({ y, height });
+        y += height;
+      }
       const s: DragSession = {
         keys: current.keys,
         from,
@@ -267,8 +275,7 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
             }}
             collapsable={false}
             onLayout={(e: LayoutChangeEvent) => {
-              const { y, height } = e.nativeEvent.layout;
-              layouts.current.set(key, { y, height });
+              heights.current.set(key, e.nativeEvent.layout.height);
             }}
             style={[{ transform: [{ translateY }] }, drag?.from === i && styles.dragged]}
           >
