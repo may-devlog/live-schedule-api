@@ -1,9 +1,22 @@
 # AWS database backup
 
-The `Database Backup (AWS)` GitHub Actions workflow creates a consistent online
-backup of the SQLite database on EC2, checks it with `PRAGMA integrity_check`,
-compresses it, and uploads the backup plus its SHA-256 checksum to a private S3
-bucket. No database file passes through GitHub and no long-lived AWS key is used.
+`backup-db.sh` runs on EC2. It creates a consistent online backup of the SQLite
+database, checks it with `PRAGMA integrity_check`, compresses it, and uploads the
+backup plus its SHA-256 checksum to a private S3 bucket. No database file passes
+through GitHub and no long-lived AWS key is used.
+
+It is started from two places:
+
+- **EventBridge Scheduler**, every day at 12:00 JST. This is the daily backup. It
+  does not depend on GitHub, which disables scheduled workflows after 60 days
+  without repository activity.
+- **The `Database Backup (AWS)` GitHub Actions workflow**, before every backend
+  deploy and when run manually. Its own daily schedule stays only until the AWS
+  schedule is confirmed to be working.
+
+A CloudWatch alarm emails you when no scheduled backup has succeeded for over 26
+hours, whether the backup failed or never started. Deploy and manual backups do
+not count, so they cannot hide a stopped schedule.
 
 ## One-time setup
 
@@ -14,8 +27,13 @@ Prerequisites:
   by the deploy workflow are working.
 - You know the name of the IAM role attached to the EC2 instance. In the EC2
   console it is the instance's IAM role (not its instance profile name).
+- `backup-db.sh` has been deployed to
+  `/opt/live-schedule-api/backend/aws-backup/` on the instance. The deploy workflow
+  does this when the file reaches `master`.
 
-Deploy the backup bucket and attach its least-privilege policy to the EC2 role:
+Create or update the backup bucket, the EC2 role's policy, the daily schedule, and
+the alarm. When updating an existing stack, omit any parameter to keep its current
+value; `Ec2InstanceId` and `NotificationEmail` are required the first time:
 
 ```bash
 aws cloudformation deploy \
@@ -23,8 +41,16 @@ aws cloudformation deploy \
   --stack-name live-schedule-api-backup \
   --template-file backend/aws-backup/cloudformation.yml \
   --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides Ec2InstanceRoleName=YOUR_EC2_ROLE_NAME RetentionDays=30
+  --parameter-overrides \
+    Ec2InstanceRoleName=YOUR_EC2_ROLE_NAME \
+    RetentionDays=30 \
+    Ec2InstanceId=YOUR_EC2_INSTANCE_ID \
+    NotificationEmail=YOUR_EMAIL_ADDRESS
 ```
+
+AWS then emails a subscription confirmation. Open its link, or no alerts arrive.
+The alarm starts in the `ALARM` state and changes to `OK` after the first
+scheduled backup succeeds.
 
 Get the generated bucket name:
 
@@ -39,6 +65,18 @@ aws cloudformation describe-stacks \
 In GitHub, open **Settings > Secrets and variables > Actions > Variables**, add
 `AWS_BACKUP_BUCKET`, and set it to that bucket name. Then run **Database Backup
 (AWS)** manually once. Confirm that the run logs end with `Backup completed`.
+
+After the next 12:00 JST, confirm that the scheduled backup also ran. This must
+print a recent timestamp and `Success`:
+
+```bash
+aws ssm list-commands --no-paginate \
+  --region ap-northeast-1 \
+  --query "Commands[?Comment=='Scheduled live-schedule-api SQLite backup'] | [0].[RequestedDateTime,Status]" \
+  --output text
+```
+
+Once it has, remove the `schedule` trigger from `.github/workflows/backup-db.yml`.
 
 After the first successful AWS backup, delete the obsolete repository secrets
 `FLY_API_TOKEN`, `B2_APPLICATION_KEY_ID`, `B2_APPLICATION_KEY`, and

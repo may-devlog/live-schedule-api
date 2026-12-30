@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: S3 backup storage and least-privilege EC2 access for live-schedule-api
+Description: Daily SQLite backup schedule, S3 storage and missed-backup alarm for live-schedule-api
 
 Parameters:
   Ec2InstanceRoleName:
@@ -10,6 +10,13 @@ Parameters:
     Default: 30
     MinValue: 1
     Description: Number of days to retain database backups
+  Ec2InstanceId:
+    Type: AWS::EC2::Instance::Id
+    Description: ID of the backend EC2 instance to back up
+  NotificationEmail:
+    Type: String
+    AllowedPattern: "[^@ ]+@[^@ ]+"
+    Description: Address notified when the daily backup has not succeeded
 
 Resources:
   BackupBucket:
@@ -71,8 +78,100 @@ Resources:
               - s3:PutObject
               - s3:GetObject
             Resource: !Sub "${BackupBucket.Arn}/database/*"
+          - Sid: ReportScheduledBackup
+            Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: "*"
+            Condition:
+              StringEquals:
+                cloudwatch:namespace: LiveScheduleApi/Backup
+
+  BackupSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: run-backup-on-backend-instance
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${Ec2InstanceId}"
+
+  DailyBackupSchedule:
+    Type: AWS::Scheduler::Schedule
+    # The instance needs its S3 and CloudWatch permissions before the first run.
+    DependsOn: Ec2BackupPolicy
+    Properties:
+      Description: Daily backup of the live-schedule-api SQLite database to S3
+      ScheduleExpression: cron(0 12 * * ? *)
+      ScheduleExpressionTimezone: Asia/Tokyo
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !Sub "arn:${AWS::Partition}:scheduler:::aws-sdk:ssm:sendCommand"
+        RoleArn: !GetAtt BackupSchedulerRole.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 3600
+          MaximumRetryAttempts: 5
+        # The script is the copy that the deploy workflow checks out on the instance.
+        # The metric is sent only after it succeeds; the alarm below watches for it.
+        Input: !Sub |
+          {
+            "DocumentName": "AWS-RunShellScript",
+            "Comment": "Scheduled live-schedule-api SQLite backup",
+            "InstanceIds": ["${Ec2InstanceId}"],
+            "Parameters": {
+              "commands": [
+                "set -e",
+                "bash /opt/live-schedule-api/backend/aws-backup/backup-db.sh '${BackupBucket}' aws-scheduler",
+                "aws cloudwatch put-metric-data --region ${AWS::Region} --namespace LiveScheduleApi/Backup --metric-name ScheduledBackupSucceeded --value 1"
+              ],
+              "executionTimeout": ["900"]
+            }
+          }
+
+  BackupAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+
+  MissedBackupAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: No scheduled live-schedule-api database backup has succeeded for over 26 hours
+      Namespace: LiveScheduleApi/Backup
+      MetricName: ScheduledBackupSucceeded
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 26
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      # A failed or skipped backup sends nothing, so silence must raise the alarm.
+      TreatMissingData: breaching
+      AlarmActions:
+        - !Ref BackupAlertTopic
+      OKActions:
+        - !Ref BackupAlertTopic
 
 Outputs:
   BackupBucketName:
     Description: Set this value as the GitHub repository variable AWS_BACKUP_BUCKET
     Value: !Ref BackupBucket
+  BackupScheduleName:
+    Description: EventBridge Scheduler schedule that runs the daily backup
+    Value: !Ref DailyBackupSchedule

@@ -57,7 +57,7 @@ frontend (Expo / React Native)  --->  backend (Rust / Axum API)  --->  SQLite
 | ワークフロー | 役割 |
 | --- | --- |
 | `deploy-backend.yml` | `master` push時にバックエンドをAWS EC2へ自動デプロイ |
-| `backup-db.yml` | DBの自動バックアップ（毎日定時実行、デプロイ前にも実行） |
+| `backup-db.yml` | DBの自動バックアップ（デプロイ前に実行、手動実行も可）。毎日の定期実行はAWS側へ移行中（[手順](backend/aws-backup/README.md)） |
 | `repair-shishamo-order.yml` | 表示順データの手動メンテナンス用（手動実行） |
 
 ## ディレクトリ構成（抜粋）
