@@ -254,9 +254,11 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
   }, [year, shareId, authenticated, fetchAvailableYears, fetchSchedules, fetchStays]);
 
   const visibleSchedules = useMemo(() => {
-    const visible = subGrouping === "status" ? schedules : schedules.filter((item) => !isCanceledSchedule(item));
+    // 取消のライブは、メイン・サブのどちらかでステータス別にしたときだけ表示する
+    const showCanceled = mainGrouping === "status" || subGrouping === "status";
+    const visible = showCanceled ? schedules : schedules.filter((item) => !isCanceledSchedule(item));
     return [...visible].sort((a, b) => compareSchedules(a, b, sortOrder));
-  }, [schedules, subGrouping, sortOrder]);
+  }, [schedules, mainGrouping, subGrouping, sortOrder]);
 
   // 年チップの直接表示分（本年+前年の2年分と未来分）と、「…」の中に隠す過去分に分ける
   const { visibleYears, olderYears, selectedIsOlder } = useMemo(() => {
