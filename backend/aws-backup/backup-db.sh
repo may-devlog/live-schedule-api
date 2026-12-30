@@ -72,7 +72,8 @@ PYTHON
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 YEAR="${TIMESTAMP:0:4}"
 MONTH="${TIMESTAMP:4:2}"
-ARCHIVE="app.db.${TIMESTAMP}.gz"
+# GitHub and AWS can start a backup in the same second, so add mktemp's unique suffix.
+ARCHIVE="app.db.${TIMESTAMP}-${BACKUP_DIR##*.}.gz"
 gzip -9c "$BACKUP_DIR/app.db" > "$BACKUP_DIR/$ARCHIVE"
 (cd "$BACKUP_DIR" && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
 S3_PREFIX="s3://${S3_BUCKET}/database/${YEAR}/${MONTH}"

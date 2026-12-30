@@ -153,15 +153,27 @@ Resources:
   MissedBackupAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmDescription: No scheduled live-schedule-api database backup has succeeded for over 26 hours
-      Namespace: LiveScheduleApi/Backup
-      MetricName: ScheduledBackupSucceeded
-      Statistic: Sum
-      Period: 3600
+      AlarmDescription: No scheduled live-schedule-api database backup has succeeded for about 26 hours
+      # CloudWatch looks further back than 26 hours when data is missing, so an older
+      # success could hold the alarm at OK. FILL turns each silent hour into a 0.
+      Metrics:
+        - Id: succeeded
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: LiveScheduleApi/Backup
+              MetricName: ScheduledBackupSucceeded
+            Period: 3600
+            Stat: Sum
+        - Id: succeeded_or_zero
+          Expression: FILL(succeeded, 0)
+          Label: Scheduled backups succeeded per hour
+          ReturnData: true
       EvaluationPeriods: 26
       Threshold: 1
       ComparisonOperator: LessThanThreshold
-      # A failed or skipped backup sends nothing, so silence must raise the alarm.
+      # FILL has nothing to fill when no backup has ever succeeded, so also treat
+      # missing data as a missed backup.
       TreatMissingData: breaching
       AlarmActions:
         - !Ref BackupAlertTopic
