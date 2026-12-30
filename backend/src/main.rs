@@ -2,6 +2,7 @@ mod apple_billing;
 mod google_play_billing;
 mod share_moderation;
 mod billing_attempts;
+mod option_parent;
 mod option_rename;
 mod option_store;
 mod option_usage;

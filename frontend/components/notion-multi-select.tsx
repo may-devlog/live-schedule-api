@@ -11,13 +11,26 @@ import {
   ActivityIndicator,
 } from "react-native";
 import type { SelectOption } from "../types/select-option";
-import { appendOption, editOption, getDefaultColorForLabel, moveOption, sortByOrder } from "../types/select-option";
+import { appendOption, getDefaultColorForLabel, sortByOrder } from "../types/select-option";
 import { NotionTag } from "./notion-tag";
 import { ColorPicker } from "./color-picker";
-import { ReorderList, ReorderScrollView } from "./reorderable-list";
+import { ParentPicker } from "./parent-picker";
+import { ReorderList, ReorderScrollView, TREE_INDENT, type TreeReorder } from "./reorderable-list";
 import { saveSelectOptions, loadSelectOptionsSortOrder, saveSelectOptionsSortOrder } from "../utils/select-options-storage";
 import { sortByKanaOrder } from "../utils/kana-reading";
 import { confirmDeleteOption } from "../utils/confirm-delete-option";
+import {
+  applyDrop,
+  arrangeByParent,
+  canBeParent,
+  depthOf,
+  editPerformer,
+  normalizeParents,
+  planDrop,
+  setGroup,
+  stepOption,
+  subtreeOf,
+} from "../utils/option-parent";
 import { renameOption } from "../utils/rename-option";
 import { notifySaveError } from "../utils/option-save-error";
 
@@ -61,6 +74,8 @@ export function NotionMultiSelect({
   const [tempOptions, setTempOptions] = useState<SelectOption[]>(options);
   const [newOptionText, setNewOptionText] = useState("");
   const [newOptionColor, setNewOptionColor] = useState(getDefaultColorForLabel(""));
+  const [newOptionParent, setNewOptionParent] = useState<string | null>(null); // 追加・編集中の選択肢の親
+  const [newGroupName, setNewGroupName] = useState(""); // 編集中の選択肢のグループ名。空なら選択肢の名前のまま
   const [showColorPicker, setShowColorPicker] = useState(false);
   const [editingLabel, setEditingLabel] = useState<string | null>(null); // 編集中の選択肢
   const [isKanaOrder, setIsKanaOrder] = useState(false); // 五十音順かどうか
@@ -136,7 +151,7 @@ export function NotionMultiSelect({
       setIsSortingKana(true);
       sortByKanaOrder(tempOptions).then((sorted) => {
         if (!cancelled) {
-          setDisplayedOptions(sorted);
+          setDisplayedOptions(arrangeByParent(sorted));
           setIsSortingKana(false);
         }
       });
@@ -145,7 +160,7 @@ export function NotionMultiSelect({
       // cancelledとなりその.then()内のsetIsSortingKana(false)は実行されない
       // ため、ここで確実に解除しておく（スピナーが残り続けるのを防ぐ）
       setIsSortingKana(false);
-      setDisplayedOptions(sortByOrder(tempOptions));
+      setDisplayedOptions(arrangeByParent(sortByOrder(tempOptions)));
     }
     return () => {
       cancelled = true;
@@ -167,6 +182,15 @@ export function NotionMultiSelect({
     );
   };
 
+  // 追加・編集の入力欄を空に戻す
+  const resetForm = () => {
+    setEditingLabel(null);
+    setNewOptionText("");
+    setNewOptionColor(getDefaultColorForLabel(""));
+    setNewOptionParent(null);
+    setNewGroupName("");
+  };
+
   const handleAddOption = () => {
     if (!newOptionText.trim() || busy) return;
 
@@ -182,11 +206,11 @@ export function NotionMultiSelect({
       color: newOptionColor,
     };
 
-    const updatedOptions = appendOption(tempOptions, newOption); // 最後に追加
+    // 最後に追加する。親を選んだ場合は、そのグループの最後になる
+    const updatedOptions = setGroup(appendOption(tempOptions, newOption), trimmed, { parent: newOptionParent });
     setTempOptions(updatedOptions);
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
-    setNewOptionText("");
-    setNewOptionColor(getDefaultColorForLabel(""));
+    resetForm();
 
     // 新しいオプションを自動的に選択
     const newSelectedValues = [...selectedValues, trimmed];
@@ -198,6 +222,8 @@ export function NotionMultiSelect({
     setEditingLabel(option.label);
     setNewOptionText(option.label);
     setNewOptionColor(option.color || getDefaultColorForLabel(option.label));
+    setNewOptionParent(option.parent ?? null);
+    setNewGroupName(option.groupName ?? "");
     setShowColorPicker(false);
   };
 
@@ -209,7 +235,8 @@ export function NotionMultiSelect({
       setEditingLabel(null); // 編集中に一覧から無くなった
       return;
     }
-    const updatedOptions = editOption(tempOptions, oldLabel, newLabel, newOptionColor);
+    const newGroup = { parent: newOptionParent, groupName: newGroupName };
+    const updatedOptions = editPerformer(tempOptions, oldLabel, newLabel, newOptionColor, newGroup);
 
     // 選択されていた場合は選択も更新（まとめた結果の重複は除く）
     const renameIn = (current: string | null) =>
@@ -221,7 +248,7 @@ export function NotionMultiSelect({
     };
 
     if (newLabel === oldLabel || !options.some((opt) => opt.label === oldLabel)) {
-      // 色だけの変更か、まだ保存していない選択肢の変更
+      // 名前以外の変更か、まだ保存していない選択肢の変更
       // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
       setTempOptions(updatedOptions);
       renameSelected();
@@ -229,7 +256,7 @@ export function NotionMultiSelect({
       // 名前が変わる場合は、登録済みのデータも合わせてその場で変更する
       // まだ決定していない他の追加や削除は一緒に保存しないよう、保存済みの一覧を元にする
       const opened = openCount.current;
-      const savedOptions = editOption(options, oldLabel, newLabel, newOptionColor);
+      const savedOptions = editPerformer(options, oldLabel, newLabel, newOptionColor, newGroup);
       setIsRenaming(true);
       const renamed = await renameOption({
         column: "TARGETS",
@@ -251,9 +278,7 @@ export function NotionMultiSelect({
       renameSelected();
     }
 
-    setEditingLabel(null);
-    setNewOptionText("");
-    setNewOptionColor(getDefaultColorForLabel(""));
+    resetForm();
   };
 
   const handleRemoveOption = async (label: string) => {
@@ -265,16 +290,14 @@ export function NotionMultiSelect({
       label,
       isSelected: selectedValues.includes(label),
       isOpen: () => latest.current.showModal && openCount.current === opened,
+      note: hasChildren(label) ? "このグループに入っている選択肢は、グループから外れます。" : undefined,
     });
     setCheckingLabel(null);
     if (!confirmed) return;
 
-    setTempOptions((prev) => prev.filter((opt) => opt.label !== label));
-    if (editingLabel === label) {
-      setEditingLabel(null);
-      setNewOptionText("");
-      setNewOptionColor(getDefaultColorForLabel(""));
-    }
+    setTempOptions((prev) => normalizeParents(prev.filter((opt) => opt.label !== label)));
+    if (editingLabel === label) resetForm();
+    else if (newOptionParent === label) setNewOptionParent(null);
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
 
     // 選択されていた場合は選択からも削除
@@ -349,14 +372,48 @@ export function NotionMultiSelect({
   };
 
   // ドラッグで並び替えたときのハンドラー
-  const handleMove = (from: string, to: string) => {
-    if (!onOptionsChange || busy) return;
-    const updatedOptions = moveOption(tempOptions, from, to);
-    if (!updatedOptions) return;
+  const applyMove = (updatedOptions: SelectOption[] | null) => {
+    if (!updatedOptions || busy) return;
     setTempOptions(updatedOptions);
     setDisplayedOptions(updatedOptions); // 離した直後に元の並びが見えないよう、同時に反映する
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
   };
+
+  const hasChildren = (label: string) => tempOptions.some((opt) => opt.parent === label);
+  const parentOf = (label: string) => tempOptions.find((opt) => opt.label === label)?.parent ?? null;
+  const tree: TreeReorder = {
+    blockSize: (label) => subtreeOf(displayedOptions, label).length,
+    plan: (label, target) => {
+      const plan = planDrop(displayedOptions, label, target.key, target.position);
+      if (!plan) return null;
+      const changed = plan.parent !== parentOf(label);
+      return {
+        index: plan.index,
+        depth: plan.parent === null ? 0 : depthOf(displayedOptions, plan.parent) + 1,
+        hint: !changed ? undefined : plan.parent ? `${plan.parent}とグループ化する` : "グループから外す",
+      };
+    },
+    onDrop: (label, target) => {
+      const plan = planDrop(displayedOptions, label, target.key, target.position);
+      if (plan) applyMove(applyDrop(displayedOptions, label, plan));
+    },
+    onStep: (label, direction) => applyMove(stepOption(displayedOptions, label, direction)),
+  };
+  const parentCandidates = displayedOptions.filter((opt) => canBeParent(displayedOptions, editingLabel, opt.label));
+  const parentPicker = (
+    <ParentPicker
+      key={editingLabel ?? ""}
+      value={newOptionParent}
+      candidates={parentCandidates}
+      depthOf={(label) => depthOf(displayedOptions, label)}
+      onValueChange={setNewOptionParent}
+      disabledReason={
+        editingLabel !== null && parentCandidates.length === 0 && hasChildren(editingLabel)
+          ? "孫までいるため、選べません"
+          : undefined
+      }
+    />
+  );
 
   // 保存ボタンのハンドラー
   const handleSaveOrder = async () => {
@@ -489,7 +546,7 @@ export function NotionMultiSelect({
             )}
 
             {editingLabel !== null ? (
-              <View style={styles.editOptionContainer}>
+              <View>
                 <Text style={styles.sectionTitle}>選択肢を編集</Text>
                 <TextInput
                   style={styles.addOptionInput}
@@ -525,6 +582,20 @@ export function NotionMultiSelect({
                     inline={true}
                   />
                 </View>
+                {parentPicker}
+                {hasChildren(editingLabel) && (
+                  <View style={styles.groupNameRow}>
+                    <Text style={styles.groupNameLabel}>グループ名</Text>
+                    <TextInput
+                      style={styles.groupNameInput}
+                      value={newGroupName}
+                      onChangeText={setNewGroupName}
+                      placeholder={newOptionText.trim() || editingLabel}
+                      placeholderTextColor="#9b9a97"
+                      accessibilityLabel="グループ名"
+                    />
+                  </View>
+                )}
                 <View style={styles.editActions}>
                   <TouchableOpacity
                     style={[
@@ -549,9 +620,7 @@ export function NotionMultiSelect({
                       if (e && e.nativeEvent) {
                         e.stopPropagation();
                       }
-                      setEditingLabel(null);
-                      setNewOptionText("");
-                      setNewOptionColor(getDefaultColorForLabel(""));
+                      resetForm();
                     }}
                   >
                     <Text style={styles.cancelButtonText}>キャンセル</Text>
@@ -560,7 +629,7 @@ export function NotionMultiSelect({
               </View>
             ) : (
               onOptionsChange && (
-                <View style={styles.addOptionContainer}>
+                <View>
                   <Text style={styles.sectionTitle}>新しい選択肢を追加</Text>
                   <TextInput
                     style={styles.addOptionInput}
@@ -575,6 +644,7 @@ export function NotionMultiSelect({
                     label="色"
                     inline={true}
                   />
+                  {parentPicker}
                   <TouchableOpacity
                     style={[
                       styles.addButton,
@@ -601,11 +671,11 @@ export function NotionMultiSelect({
                 items={displayedOptions}
                 keyOf={optionKey}
                 disabled={busy}
-                onMove={handleMove}
+                tree={tree}
                 renderItem={(option, handle) => {
                 const isSelected = selectedValues.includes(option.label);
                 return (
-                  <View style={styles.optionRow}>
+                  <View style={[styles.optionRow, !!option.parent && { marginLeft: TREE_INDENT * depthOf(displayedOptions, option.label) }]}>
                     <TouchableOpacity
                       style={[
                         styles.optionItem,
@@ -613,10 +683,15 @@ export function NotionMultiSelect({
                       ]}
                       onPress={() => handleToggleOption(option)}
                     >
-                      <NotionTag
-                        label={option.label}
-                        color={option.color}
-                      />
+                      <View style={styles.optionNames}>
+                        <NotionTag
+                          label={option.label}
+                          color={option.color}
+                        />
+                        {!!option.groupName && (
+                          <Text style={styles.groupNameNote} numberOfLines={1}>{option.groupName}</Text>
+                        )}
+                      </View>
                       {isSelected && (
                         <Text style={styles.checkmark}>✓</Text>
                       )}
@@ -777,6 +852,23 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     marginBottom: 8,
   },
+  groupNameRow: { flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 12 },
+  groupNameLabel: { fontSize: 12, fontWeight: "600", color: "#37352f" },
+  groupNameInput: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 36,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderWidth: 1,
+    borderColor: "#e9e9e7",
+    borderRadius: 3,
+    fontSize: 14,
+    color: "#37352f",
+  },
+  // 名前とグループ名が1行に収まらなければ、グループ名を次の行に置く
+  optionNames: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", flexShrink: 1, columnGap: 8, rowGap: 2 },
+  groupNameNote: { maxWidth: "100%", fontSize: 11, color: "#787774" },
   optionItem: {
     flexDirection: "row",
     alignItems: "center",
@@ -820,18 +912,6 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     color: "#787774",
     marginBottom: 8,
-  },
-  addOptionContainer: {
-    marginTop: 16,
-    paddingTop: 16,
-    borderTopWidth: 1,
-    borderTopColor: "#e9e9e7",
-  },
-  editOptionContainer: {
-    marginTop: 16,
-    paddingTop: 16,
-    borderTopWidth: 1,
-    borderTopColor: "#e9e9e7",
   },
   addOptionInput: {
     backgroundColor: "#f7f6f3",

@@ -7,7 +7,7 @@ use chrono::Utc;
 use serde_json::Value;
 use sqlx::{Pool, Sqlite, SqliteConnection, Transaction};
 
-use crate::{option_usage, status_group, ErrorResponse};
+use crate::{option_parent, option_usage, status_group, ErrorResponse};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -57,7 +57,7 @@ pub fn labels(options: &[Value]) -> Vec<&str> {
 }
 
 // 画面が持っていた一覧が、保存済みの一覧と同じ内容か。並び順の違いは問わない
-// 保存済みの一覧に無い色と枠は、画面が読み込み時に補うため比べない
+// 保存済みの一覧に無い色と枠は、画面が読み込み時に補うため比べない。親とグループ名は補わないため、常に比べる
 fn is_same_list(saved: &[Value], previous: &[Value]) -> bool {
     fn find<'a>(list: &'a [Value], option: &Value) -> Option<&'a Value> {
         list.iter().find(|o| o["label"] == option["label"])
@@ -71,7 +71,7 @@ fn is_same_list(saved: &[Value], previous: &[Value]) -> bool {
                 ["color", "group"].iter().all(|key| {
                     let value = text(option, key);
                     value.is_none() || value == text(known, key)
-                })
+                }) && option_parent::is_same(option, known)
             })
         })
 }
@@ -120,6 +120,12 @@ pub async fn write(conn: &mut SqliteConnection, user_id: i64, mut list: OptionLi
     }
     if matches!((list.stay, list.option_type.as_str()), (false, "statuses") | (true, "STATUS")) {
         status_group::keep_saved_groups(&mut list.options, &saved);
+    }
+    if !list.stay && list.option_type == "targets" {
+        if list.previous.is_none() {
+            option_parent::keep_saved(&mut list.options, &saved);
+        }
+        option_parent::normalize(&mut list.options);
     }
 
     let mut query = sqlx::query(if exists { update_sql } else { insert_sql })
@@ -224,8 +230,33 @@ mod tests {
             saved("SELECT options_json FROM stay_select_options").await,
             r#"[{"group":"canceled","label":"中止"},{"label":"Keep"}]"#
         );
+        // 出演者の親は、別の端末で変わっていれば拒否する。previousを送らない古いアプリの保存では補い、
+        // 親を消した場合は子から外す
+        let targets = |options: serde_json::Value, previous: Option<serde_json::Value>| {
+            let mut l = list(false, "targets", &[], None);
+            l.options = options.as_array().unwrap().clone();
+            l.previous = previous.map(|p| p.as_array().unwrap().clone());
+            l
+        };
+        let grouped = json!([{"groupName":"G","label":"P"},{"label":"C","parent":"P"}]);
+        let flat = json!([{"label":"P"},{"label":"C"}]);
+        let targets_sql = "SELECT options_json FROM select_options WHERE option_type = 'targets'";
+        sqlx::query("ALTER TABLE schedules ADD COLUMN target TEXT").execute(&pool).await.unwrap();
+        sqlx::query("ALTER TABLE schedules ADD COLUMN lineup TEXT").execute(&pool).await.unwrap();
+        save(&pool, 1, targets(grouped.clone(), Some(json!([])))).await.unwrap();
+        let stale = save(&pool, 1, targets(flat.clone(), Some(flat.clone()))).await;
+        assert!(matches!(stale, Err(StoreError::Changed)));
+        save(&pool, 1, targets(flat.clone(), None)).await.unwrap();
+        assert_eq!(saved(targets_sql).await, grouped.to_string());
+        save(&pool, 1, targets(flat.clone(), Some(grouped.clone()))).await.unwrap();
+        assert_eq!(saved(targets_sql).await, flat.to_string());
+        let stale = save(&pool, 1, targets(grouped.clone(), Some(grouped.clone()))).await;
+        assert!(matches!(stale, Err(StoreError::Changed)));
+        save(&pool, 1, targets(json!([{"label":"C","parent":"P"}]), Some(flat))).await.unwrap();
+        assert_eq!(saved(targets_sql).await, r#"[{"label":"C"}]"#);
+
         // 一覧が未保存でも、使用中の選択肢は消せない
-        sqlx::query("INSERT INTO schedules VALUES (2, 2, NULL, NULL, 'A')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO schedules (id, user_id, category) VALUES (2, 2, 'A')").execute(&pool).await.unwrap();
         let used = save(&pool, 2, list(false, "categories", &["X"], Some(&["A", "X"]))).await;
         assert!(matches!(used, Err(StoreError::InUse)));
         // 未保存なら新規作成する

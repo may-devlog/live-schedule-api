@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
 
 use crate::{
+    option_parent,
     option_store::{self, OptionList, StoreError},
     option_usage::refers_to,
     AuthenticatedUser, ErrorResponse,
@@ -90,7 +91,7 @@ async fn rename(
     name: &str,
     from: &str,
     to: &str,
-    options: Vec<serde_json::Value>,
+    mut options: Vec<serde_json::Value>,
     previous: Vec<serde_json::Value>,
 ) -> Result<u64, StoreError> {
     let Some(column) = column(name) else {
@@ -102,6 +103,7 @@ async fn rename(
     let mut fields = vec![column.field];
     if name == "targets" {
         fields.push("lineup");
+        option_parent::rename(&mut options, from, to);
     }
     let owner = if column.table == "schedules" {
         "user_id = ?"
@@ -225,6 +227,18 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM select_options), (SELECT COUNT(*) FROM stay_select_options)",
         ).fetch_one(&pool).await.unwrap();
         assert_eq!((live, stay), (7, 2));
+    }
+
+    #[tokio::test]
+    async fn keeps_children_when_the_parent_is_renamed() {
+        let pool = pool().await;
+        let previous = vec![json!({"label": "A"}), json!({"label": "B", "parent": "A"})];
+        // 親子関係を知らない古いアプリは、子の参照を変えずに送ってくる
+        let options = vec![json!({"label": "Z"}), json!({"label": "B", "parent": "A"})];
+        rename(&pool, 1, "targets", "A", "Z", options, previous).await.unwrap();
+        let (json,): (String,) = sqlx::query_as("SELECT options_json FROM select_options WHERE option_type = 'targets'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(json, r#"[{"label":"Z"},{"label":"B","parent":"Z"}]"#);
     }
 
     #[tokio::test]

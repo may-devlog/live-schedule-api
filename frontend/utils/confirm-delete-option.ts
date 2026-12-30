@@ -80,8 +80,9 @@ export async function confirmDeleteOption(params: {
   label: string;
   isSelected: boolean;
   isOpen: () => boolean;
+  note?: string; // 削除で変わることの補足
 }): Promise<boolean> {
-  const { column, label, isSelected, isOpen } = params;
+  const { column, label, isSelected, isOpen, note } = params;
   const usage = await fetchUsage(column, label);
   if (!isOpen()) return false;
 
@@ -94,6 +95,7 @@ export async function confirmDeleteOption(params: {
 
   const message =
     (isSelected ? "この画面で選択中のため、選択が解除されます。\n" : "") +
+    (note ? `${note}\n` : "") +
     `「${label}」を削除してもよろしいですか？`;
   if (Platform.OS === "web") return window.confirm(message);
 

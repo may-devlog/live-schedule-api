@@ -7,6 +7,9 @@ export type SelectOption = {
   color?: string; // カラーコード（例: "#FF5733"）
   order?: number; // 並び順（カスタム順の場合に使用）
   group?: StatusGroup; // ステータスの枠（ステータス以外では使わない）
+  // グループの親の名前と、子を持つ選択肢のグループ名（出演者以外では使わない）。扱いはutils/option-parent.tsにまとめている
+  parent?: string;
+  groupName?: string;
 };
 
 // 選択肢のデフォルト色（Notion風の薄いパステルカラー）

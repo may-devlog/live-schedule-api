@@ -289,7 +289,7 @@ Stripe / Google Play / Apple など、決済プロバイダごとのサブスク
 | id | INTEGER | NO | AUTO_INCREMENT | 主キー | PRIMARY KEY |
 | user_id | INTEGER | NO | - | ユーザーID | FOREIGN KEY制約なし（アプリケーション側でuser_idの整合性を保証） |
 | option_type | TEXT | NO | - | 対象フィールド種別 | GROUPS, CATEGORIES, AREAS, TARGETS, SELLERS, STATUSES, TRANSPORTATIONS 等 |
-| options_json | TEXT | NO | - | 選択肢一覧 | JSON配列（各選択肢の名称・色などを含む） |
+| options_json | TEXT | NO | - | 選択肢一覧 | JSON配列（各選択肢の名称・色などを含む。出演者は、グループの親の名称をparent、任意のグループ名をgroupNameに持つ） |
 | sort_order | TEXT | YES | 'custom' | 並び順の方式 | `'custom'`（ドラッグ・↑↓ボタンによる任意の順序）または`'kana'`（五十音順） |
 | created_at | TEXT | YES | NULL | 作成日時 | |
 | updated_at | TEXT | YES | NULL | 更新日時 | |

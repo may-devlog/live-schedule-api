@@ -13,6 +13,7 @@ import { groupSchedulesNested, type GroupingField, type MainGroupingField, type 
 import { loadSelectOptionsMap } from "../utils/load-select-options-map";
 import { loadSelectOptions, loadStaySelectOptions } from "../utils/select-options-storage";
 import { fetchTrafficBySchedule } from "../utils/fetch-traffic-by-schedule";
+import { buildFamilies, type FamilyNode } from "../utils/option-parent";
 import { isCanceledSchedule } from "../utils/status-group";
 import { calculateTotalCostWithReturnFlag, type TrafficBySchedule } from "../utils/calculate-total-cost";
 import { fetchReadings, compareByReading } from "../utils/kana-reading";
@@ -67,6 +68,18 @@ const STAY_GROUPING_OPTIONS: [string, string][] = [["none", "なし"], ["website
 const isGroupingOptionDisabled = (value: GroupingField, other: GroupingField) =>
   value !== "none" &&
   (value === other || (value === "target" && other === "lineup") || (value === "lineup" && other === "target"));
+
+// 選択肢に親子関係（グループ）を持てる項目
+const isPerformerField = (field: GroupingField) => field === "target" || field === "lineup";
+const NO_NAMES = new Map<string, string>();
+
+// 親子をまとめた集計。schedulesは子と孫の分も含む
+type Family<T> = { title: string; own: T | null; children: Family<T>[]; schedules: Schedule[] };
+
+// 複数の出演者に含まれる公演を、合計で重ねて数えないようにする
+function uniqueSchedules(schedules: Schedule[]) {
+  return Array.from(new Map(schedules.map((schedule) => [schedule.id, schedule])).values());
+}
 
 // グループ化のチップ行。選択肢が幅に収まらない場合は折り返さず横スクロールで1行に収める
 function GroupingChipsRow({ label, options, selected, onSelect, isDisabled }: {
@@ -151,6 +164,8 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
   const [areaColors, setAreaColors] = useState<Map<number, string>>(new Map());
   const [trafficBySchedule, setTrafficBySchedule] = useState<TrafficBySchedule>(new Map());
   const [selectOptionsMap, setSelectOptionsMap] = useState<Map<string, Map<string, number>>>(new Map());
+  const [performerParents, setPerformerParents] = useState<Map<string, string>>(NO_NAMES);
+  const [performerGroupNames, setPerformerGroupNames] = useState<Map<string, string>>(NO_NAMES);
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -189,7 +204,10 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
         // Totals, option ordering and colors enrich the cards but are not
         // required to show the archive. Load them without blocking year changes.
         loadSelectOptionsMap(optionOwner).then((optionMaps) => {
-          if (active) setSelectOptionsMap(optionMaps.orderMap);
+          if (!active) return;
+          setSelectOptionsMap(optionMaps.orderMap);
+          setPerformerParents(optionMaps.performerParents);
+          setPerformerGroupNames(optionMaps.performerGroupNames);
         }).catch(() => undefined);
         Promise.all([
           Promise.all([
@@ -277,29 +295,47 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
       const comparison = groupBoundary(a, sortOrder).localeCompare(groupBoundary(b, sortOrder));
       return sortOrder === "asc" ? comparison : -comparison;
     };
-    const sorted = grouped
-      .map((mainGroup) => ({
-        ...mainGroup,
-        subGroups: [...mainGroup.subGroups]
-          .map((subGroup) => ({ ...subGroup, data: [...subGroup.data].sort((a, b) => compareSchedules(a, b, sortOrder)) }))
-          .sort((a, b) => compareGroups(a.data, b.data)),
-      }))
-      .sort((a, b) => compareGroups(a.subGroups.flatMap((group) => group.data), b.subGroups.flatMap((group) => group.data)));
+    // 出演者・お目当ては、メインに選んだときだけ「グループ順」の設定で並べる
+    const comparePerformers = (titleA: string, a: Schedule[], titleB: string, b: Schedule[]) => {
+      if (titleA === "未設定") return 1;
+      if (titleB === "未設定") return -1;
+      if (mainSortMode === "kana") return compareByReading(titleA, titleB, kanaReadings);
+      return groupBoundary(a, "asc").localeCompare(groupBoundary(b, "asc")) || titleA.localeCompare(titleB, "ja");
+    };
+    // 親子（孫まで）をまとめてから、同じ親を持つものどうしを同じ基準で並べる
+    const toFamilies = <T extends { title: string }>(
+      groups: T[],
+      field: GroupingField,
+      schedulesOf: (group: T) => Schedule[],
+      compare: (titleA: string, a: Schedule[], titleB: string, b: Schedule[]) => number
+    ): Family<T>[] => {
+      // グループは、見出しに出るグループ名で並べる
+      const shownTitle = (family: Family<T>) =>
+        (family.children.length > 0 && performerGroupNames.get(family.title)) || family.title;
+      const build = (nodes: FamilyNode<T>[]): Family<T>[] =>
+        nodes
+          .map((node) => {
+            const children = build(node.children);
+            const own = node.own ? schedulesOf(node.own) : [];
+            return { ...node, children, schedules: uniqueSchedules([...own, ...children.flatMap((child) => child.schedules)]) };
+          })
+          .sort((a, b) => compare(shownTitle(a), a.schedules, shownTitle(b), b.schedules));
+      return build(buildFamilies(groups, isPerformerField(field) ? performerParents : NO_NAMES));
+    };
+    const byDate = (_titleA: string, a: Schedule[], _titleB: string, b: Schedule[]) => compareGroups(a, b);
 
-    if (mainGrouping === "target" || mainGrouping === "lineup") {
-      return sorted.sort((a, b) => {
-        if (a.title === "未設定") return 1;
-        if (b.title === "未設定") return -1;
-        if (mainSortMode === "kana") return compareByReading(a.title, b.title, kanaReadings);
-
-        const schedulesA = a.subGroups.flatMap((group) => group.data);
-        const schedulesB = b.subGroups.flatMap((group) => group.data);
-        const comparison = groupBoundary(schedulesA, "asc").localeCompare(groupBoundary(schedulesB, "asc"));
-        return comparison || a.title.localeCompare(b.title, "ja");
-      });
-    }
-    return sorted;
-  }, [visibleSchedules, mainGrouping, subGrouping, selectOptionsMap, sortOrder, mainSortMode, kanaReadings]);
+    const mainGroups = grouped.map((mainGroup) => ({
+      title: mainGroup.title,
+      schedules: uniqueSchedules(mainGroup.subGroups.flatMap((group) => group.data)),
+      subFamilies: toFamilies(
+        mainGroup.subGroups.map((group) => ({ ...group, data: [...group.data].sort((a, b) => compareSchedules(a, b, sortOrder)) })),
+        subGrouping,
+        (group) => group.data,
+        byDate
+      ),
+    }));
+    return toFamilies(mainGroups, mainGrouping, (group) => group.schedules, isPerformerField(mainGrouping) ? comparePerformers : byDate);
+  }, [visibleSchedules, mainGrouping, subGrouping, selectOptionsMap, performerParents, performerGroupNames, sortOrder, mainSortMode, kanaReadings]);
 
   // 五十音順表示のときだけ、グループ名（出演者名）の読み仮名をバックエンドから解決する
   useEffect(() => {
@@ -313,8 +349,12 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
     const titles = Array.from(
       new Set(
         groupSchedulesNested(visibleSchedules, mainGrouping, subGrouping, selectOptionsMap)
-          .map((group) => group.title)
-          .filter((title) => title !== "未設定")
+          .flatMap((group) => {
+            const parent = performerParents.get(group.title);
+            return [group.title, parent, parent && performerParents.get(parent)];
+          })
+          .flatMap((title) => [title, title && performerGroupNames.get(title)])
+          .filter((title): title is string => !!title && title !== "未設定")
       )
     );
     if (titles.length === 0) {
@@ -332,7 +372,7 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
     return () => {
       cancelled = true;
     };
-  }, [mainSortMode, mainGrouping, subGrouping, visibleSchedules, selectOptionsMap]);
+  }, [mainSortMode, mainGrouping, subGrouping, visibleSchedules, selectOptionsMap, performerParents, performerGroupNames]);
 
   const sortedStays = useMemo(
     () => [...stays].sort((a, b) => sortOrder === "asc" ? a.check_in.localeCompare(b.check_in) : b.check_in.localeCompare(a.check_in)),
@@ -376,6 +416,7 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
   }, [schedules, trafficBySchedule]);
 
   const totalCost = (schedule: Schedule) => totalCostBySchedule.get(schedule.id) ?? 0;
+  const sumCost = (items: Schedule[]) => items.reduce((sum, item) => sum + totalCost(item), 0);
   const showSharedCosts = authenticated || schedules[0]?.travel_sharing_enabled !== false;
 
   const groupColor = (field: MainGroupingField | SubGroupingField, title: string) => {
@@ -408,10 +449,10 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
         </View>
         {!mobile && <View style={styles.dateDivider} />}
         <View style={styles.cardBody}>
-          {mobile && <View style={styles.mobileDateRow}><View style={styles.mobileDateLeft}><Text style={styles.mobileDate}>{String(parts.month).padStart(2, "0")}.{parts.day}</Text><Text style={[styles.mobileWeekday, parts.tone === "sat" && styles.saturday, parts.tone === "holiday" && styles.holiday]}>{parts.weekday}</Text></View>{showCost && cost > 0 && mainGrouping !== "lineup" && <Text style={styles.cardCost}>¥{cost.toLocaleString()}</Text>}</View>}
+          {mobile && <View style={styles.mobileDateRow}><View style={styles.mobileDateLeft}><Text style={styles.mobileDate}>{String(parts.month).padStart(2, "0")}.{parts.day}</Text><Text style={[styles.mobileWeekday, parts.tone === "sat" && styles.saturday, parts.tone === "holiday" && styles.holiday]}>{parts.weekday}</Text></View>{showCost && cost > 0 && <Text style={styles.cardCost}>¥{cost.toLocaleString()}</Text>}</View>}
           <View style={styles.titleRow}>
             <Text style={styles.cardTitle} numberOfLines={2}>{item.title}</Text>
-            {!mobile && showCost && cost > 0 && mainGrouping !== "lineup" && <Text style={styles.cardCost}>¥{cost.toLocaleString()}</Text>}
+            {!mobile && showCost && cost > 0 && <Text style={styles.cardCost}>¥{cost.toLocaleString()}</Text>}
           </View>
           <View style={styles.archiveTags}>
             {!!item.area && subGrouping !== "area" && <NotionTag label={item.area} color={areaColors.get(item.id) || getOptionColorSync(item.area, "AREAS")} />}
@@ -421,6 +462,83 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
         </View>
         <Ionicons name="chevron-forward" size={24} color={colors.accent} />
       </TouchableOpacity>
+    );
+  };
+
+  // 出演者・お目当ては、畳んだままでも金額を比べられるよう、合計を見出しの右端に出す
+  const renderGroupHeader = ({ key, field, title, schedules: items, depth, isFamily = false }: {
+    key: string;
+    field: GroupingField;
+    title: string;
+    schedules: Schedule[];
+    depth: number; // 見出しの字下げの段数
+    isFamily?: boolean; // 親と子（孫）を合わせた見出しか
+  }) => {
+    const collapsed = collapsedSections.has(key);
+    const color = groupColor(field, title);
+    const total = showSharedCosts ? sumCost(items) : 0;
+    const inlineTotal = isPerformerField(field);
+    const indent = depth * 16;
+    return (
+      <React.Fragment key={key}>
+        <TouchableOpacity style={[styles.groupHeader, depth > 0 && styles.subGroupHeader, { paddingLeft: 16 + indent }]} onPress={() => toggleSection(key)}>
+          <Ionicons name={collapsed ? "chevron-forward" : "chevron-down"} size={depth > 0 ? 16 : 18} color={colors.muted} style={styles.groupChevron} />
+          {color ? (
+            <View style={[styles.groupTagWrap, isFamily && styles.familyTagWrap]}>
+              <NotionTag label={isFamily ? performerGroupNames.get(title) ?? title : title} color={color} />
+              {isFamily && <Text style={styles.familyLabel}>グループ全体</Text>}
+            </View>
+          ) : <Text style={[depth > 0 ? styles.subGroupTitle : styles.groupTitle, inlineTotal && styles.groupTagWrap]}>{title}</Text>}
+          <Text style={styles.groupCount}>({items.length})</Text>
+          {inlineTotal && total > 0 && <Text style={[styles.groupTotalText, styles.inlineTotal]}>¥{total.toLocaleString()}</Text>}
+        </TouchableOpacity>
+        {!inlineTotal && !collapsed && total > 0 && <View style={[styles.groupTotal, depth > 0 && styles.subGroupTotal, { paddingLeft: 42 + indent }]}><Text style={styles.groupTotalText}>¥{total.toLocaleString()}</Text></View>}
+      </React.Fragment>
+    );
+  };
+
+  const renderSubGroup = (mainTitle: string, subGroup: { title: string; data: Schedule[] }, depth: number) => {
+    const key = `sub-${mainTitle}-${subGroup.title}`;
+    return (
+      <View key={key}>
+        {!!subGroup.title && renderGroupHeader({ key, field: subGrouping, title: subGroup.title, schedules: subGroup.data, depth })}
+        {(!subGroup.title || !collapsedSections.has(key)) && <View style={[styles.cardList, styles.groupCardList]}>{subGroup.data.map(renderCard)}</View>}
+      </View>
+    );
+  };
+
+  // 子があれば「グループ全体」の見出しの下に、自身と子を並べる。子がさらに子（孫）を持つ場合も同じ
+  const renderFamily = <T,>(
+    family: Family<T>,
+    field: GroupingField,
+    keyPrefix: string,
+    depth: number,
+    renderOwn: (own: T, depth: number) => React.ReactNode
+  ): React.ReactNode => {
+    if (family.children.length === 0) return family.own && renderOwn(family.own, depth);
+    const key = `${keyPrefix}-${family.title}`;
+    return (
+      <View key={key}>
+        {renderGroupHeader({ key, field, title: family.title, schedules: family.schedules, depth, isFamily: true })}
+        {!collapsedSections.has(key) && <>
+          {family.own && renderOwn(family.own, depth + 1)}
+          {family.children.map((child) => renderFamily(child, field, keyPrefix, depth + 1, renderOwn))}
+        </>}
+      </View>
+    );
+  };
+
+  const renderMainGroup = (mainGroup: NonNullable<(typeof groupedSchedules)[number]["own"]>, depth: number) => {
+    const key = `main-${mainGroup.title}`;
+    return (
+      <View key={key}>
+        {!!mainGroup.title && renderGroupHeader({ key, field: mainGrouping, title: mainGroup.title, schedules: mainGroup.schedules, depth })}
+        {(!mainGroup.title || !collapsedSections.has(key)) && mainGroup.subFamilies.map((family) =>
+          renderFamily(family, subGrouping, `subfamily-${mainGroup.title}`, mainGroup.title ? depth + 1 : 0, (own, subDepth) =>
+            renderSubGroup(mainGroup.title, own, subDepth)
+          )
+        )}
+      </View>
     );
   };
 
@@ -547,44 +665,11 @@ export function SharedArchivePage({ shareId, authenticated = false, initialYear,
                 <Text style={styles.monthTitle}>{group.label}</Text>
                 <View style={styles.cardList}>{group.data.map(renderCard)}</View>
               </View>
-            )) : groupedSchedules.map((mainGroup) => {
-              const mainKey = `main-${mainGroup.title}`;
-              const mainCollapsed = collapsedSections.has(mainKey);
-              const mainCount = mainGroup.subGroups.reduce((sum, group) => sum + group.data.length, 0);
-              const mainTotal = mainGroup.subGroups.reduce((sum, group) => sum + group.data.reduce((subSum, item) => subSum + totalCost(item), 0), 0);
-              const mainColor = groupColor(mainGrouping, mainGroup.title);
-              return (
-                <View key={mainKey} style={styles.groupSection}>
-                  {!!mainGroup.title && <>
-                    <TouchableOpacity style={styles.groupHeader} onPress={() => toggleSection(mainKey)}>
-                      <Ionicons name={mainCollapsed ? "chevron-forward" : "chevron-down"} size={18} color={colors.muted} style={styles.groupChevron} />
-                      {mainColor ? <View style={styles.groupTagWrap}><NotionTag label={mainGroup.title} color={mainColor} /></View> : <Text style={styles.groupTitle}>{mainGroup.title}</Text>}
-                      <Text style={styles.groupCount}>({mainCount})</Text>
-                    </TouchableOpacity>
-                    {showSharedCosts && !mainCollapsed && mainTotal > 0 && mainGrouping !== "lineup" && <View style={styles.groupTotal}><Text style={styles.groupTotalText}>¥{mainTotal.toLocaleString()}</Text></View>}
-                  </>}
-                  {(!mainGroup.title || !mainCollapsed) && mainGroup.subGroups.map((subGroup) => {
-                    const subKey = `sub-${mainGroup.title}-${subGroup.title}`;
-                    const subCollapsed = collapsedSections.has(subKey);
-                    const subTotal = subGroup.data.reduce((sum, item) => sum + totalCost(item), 0);
-                    const subColor = groupColor(subGrouping, subGroup.title);
-                    return (
-                      <View key={subKey}>
-                        {!!subGroup.title && <>
-                          <TouchableOpacity style={[styles.groupHeader, !!mainGroup.title && styles.subGroupHeader]} onPress={() => toggleSection(subKey)}>
-                            <Ionicons name={subCollapsed ? "chevron-forward" : "chevron-down"} size={16} color={colors.muted} style={styles.groupChevron} />
-                            {subColor ? <View style={styles.groupTagWrap}><NotionTag label={subGroup.title} color={subColor} /></View> : <Text style={styles.subGroupTitle}>{subGroup.title}</Text>}
-                            <Text style={styles.groupCount}>({subGroup.data.length})</Text>
-                          </TouchableOpacity>
-                          {showSharedCosts && !subCollapsed && subTotal > 0 && mainGrouping !== "lineup" && <View style={[styles.groupTotal, !!mainGroup.title && styles.subGroupTotal]}><Text style={styles.groupTotalText}>¥{subTotal.toLocaleString()}</Text></View>}
-                        </>}
-                        {(!subGroup.title || !subCollapsed) && <View style={[styles.cardList, styles.groupCardList]}>{subGroup.data.map(renderCard)}</View>}
-                      </View>
-                    );
-                  })}
-                </View>
-              );
-            })
+            )) : groupedSchedules.map((family) => (
+              <View key={family.title} style={styles.groupSection}>
+                {renderFamily(family, mainGrouping, "family", 0, renderMainGroup)}
+              </View>
+            ))
           )}
         </View>
         <PublicFooter />
@@ -667,6 +752,9 @@ const getStyles = (colors: ThemeColors) => StyleSheet.create({
   subGroupHeader: { paddingLeft: 32, minHeight: 48, backgroundColor: colors.surfaceAlt },
   groupChevron: { width: 26 },
   groupTagWrap: { flex: 1, minWidth: 0, alignSelf: "center", justifyContent: "center" },
+  familyTagWrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "flex-start", gap: 6 },
+  familyLabel: { color: colors.muted, fontSize: 12, fontWeight: "600" },
+  inlineTotal: { minWidth: 84, marginLeft: 8, textAlign: "right" },
   groupTitle: { flexShrink: 1, color: colors.ink, fontSize: 16, fontWeight: "700" },
   subGroupTitle: { flexShrink: 1, color: colors.ink, fontSize: 14, fontWeight: "600" },
   groupCount: { marginLeft: 8, color: colors.muted, fontSize: 12 },
