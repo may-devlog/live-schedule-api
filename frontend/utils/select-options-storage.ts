@@ -220,11 +220,15 @@ export async function loadSelectOptions(
   return key === "STATUSES" ? normalizeStatusOptions(options, "live") : options;
 }
 
+// 共有ページで読み込んだ一覧のキャッシュ。自分の一覧を書き換えないよう、別の場所に保存する
+const sharedCacheKey = (key: keyof typeof STORAGE_KEYS) => `${STORAGE_KEYS[key]}_shared`;
+
 async function loadStoredSelectOptions(
   key: keyof typeof STORAGE_KEYS,
   shareId?: string
 ): Promise<SelectOption[]> {
   const defaultOptions = getDefaultOptions(key);
+  let answered = false; // サーバーから応答を得られたか
   // 動的インポートで循環依存を回避
   const AsyncStorage = (await import("@react-native-async-storage/async-storage")).default;
   
@@ -249,6 +253,7 @@ async function loadStoredSelectOptions(
         // existsは「一度でも保存されたレコードが存在するか」を表す。
         // 古い形式（配列のみ）を返すサーバーとの互換のため、その場合は配列の中身で代用する
         const existsOnServer = Array.isArray(data) ? options.length > 0 : data.exists === true;
+        answered = true;
 
         if (existsOnServer) {
           console.log(`[SelectOptions] Loaded ${options.length} options from ${shareId ? 'shared' : 'database'} for ${key}:`, options.map(opt => ({ label: opt.label, order: opt.order })));
@@ -256,6 +261,12 @@ async function loadStoredSelectOptions(
           const merged = mergeOptionsWithDefaults(options, defaultOptions);
           console.log(`[SelectOptions] Merged ${merged.length} options for ${key}:`, merged.map(opt => ({ label: opt.label, order: opt.order })));
           // データベースに保存されている場合は、ローカルストレージにも保存（キャッシュ）
+          if (shareId) {
+            // 共有ページの分は色の表示にだけ使うため、他の人のグループ（親とグループ名）は残さない
+            const colors = merged.map(({ parent, groupName, ...rest }) => rest);
+            await AsyncStorage.setItem(sharedCacheKey(key), JSON.stringify(colors));
+            return merged;
+          }
           await AsyncStorage.setItem(STORAGE_KEYS[key], JSON.stringify(merged));
           // sort_orderも保存
           await AsyncStorage.setItem(`${STORAGE_KEYS[key]}_sort_order`, sortOrder);
@@ -267,7 +278,12 @@ async function loadStoredSelectOptions(
     }
 
     // データベースにない場合は、ローカルストレージから読み込む
-    const stored = await AsyncStorage.getItem(STORAGE_KEYS[key]);
+    // 共有ページでは、誰の一覧か分からないキャッシュは使わない
+    let stored = shareId ? null : await AsyncStorage.getItem(STORAGE_KEYS[key]);
+    if (!shareId && !stored && !answered) {
+      // 自分の一覧を得られない場合（ログインせずに共有ページを見ているときなど）は、共有ページの分から色を補う
+      stored = await AsyncStorage.getItem(sharedCacheKey(key));
+    }
     if (stored) {
       const parsed = JSON.parse(stored);
       // 既存のデータが文字列配列の場合は変換

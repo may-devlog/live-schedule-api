@@ -13,7 +13,8 @@ import {
 } from "react-native";
 import { NotionTag } from "./notion-tag";
 import { ColorPicker } from "./color-picker";
-import { ReorderList, ReorderScrollView } from "./reorderable-list";
+import { ReorderList, ReorderScrollView, TREE_INDENT } from "./reorderable-list";
+import { arrangeByParent, depthOf } from "../utils/option-parent";
 import type { SelectOption, StatusGroup } from "../types/select-option";
 import { appendOption, editOption, findMissingDefaults, moveOption, sortByOrder } from "../types/select-option";
 import { sortByKanaOrder } from "../utils/kana-reading";
@@ -282,7 +283,7 @@ export function NotionSelect({
         // cancelledとなりその.then()内のsetIsSortingKana(false)は実行されない
         // ため、ここで確実に解除しておく（スピナーが残り続けるのを防ぐ）
         setIsSortingKana(false);
-        setDisplayedOptions(sortByOrder(options));
+        setDisplayedOptions(arrangeByParent(sortByOrder(options))); // お目当ては出演者のグループごとに並べる
       }
     } catch (e) {
       console.error("[NotionSelect] Error sorting options:", e);
@@ -892,7 +893,7 @@ export function NotionSelect({
                     disabled={busy}
                     onMove={handleMove}
                     renderItem={(option, handle) => (
-                <View style={styles.optionRow}>
+                <View style={[styles.optionRow, !!option.parent && { marginLeft: TREE_INDENT * depthOf(displayedOptions, option.label) }]}>
                   <TouchableOpacity
                     style={[
                       styles.optionItem,

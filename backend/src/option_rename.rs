@@ -138,6 +138,7 @@ async fn rename(
         options,
         sort_order: None,
         previous: Some(previous),
+        renamed: Some((from.to_string(), to.to_string())),
     };
     option_store::write(&mut tx, user_id, list).await?;
     tx.commit().await?;
@@ -225,6 +226,101 @@ mod tests {
             "SELECT (SELECT COUNT(*) FROM select_options), (SELECT COUNT(*) FROM stay_select_options)",
         ).fetch_one(&pool).await.unwrap();
         assert_eq!((live, stay), (7, 2));
+    }
+
+    #[tokio::test]
+    async fn keeps_children_when_the_parent_is_renamed() {
+        let pool = pool().await;
+        let previous = vec![json!({"label": "A"}), json!({"label": "B", "parent": "A"})];
+        // 親子関係を知らない古いアプリは、子の参照を変えずに送ってくる
+        let options = vec![json!({"label": "Z"}), json!({"label": "B", "parent": "A"})];
+        rename(&pool, 1, "targets", "A", "Z", options, previous).await.unwrap();
+        let (json,): (String,) = sqlx::query_as("SELECT options_json FROM select_options WHERE option_type = 'targets'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(json, r#"[{"label":"Z"},{"label":"B","parent":"Z"}]"#);
+    }
+
+    #[tokio::test]
+    async fn accepts_the_next_save_from_an_app_that_keeps_old_parents() {
+        let pool = pool().await;
+        sqlx::query("DELETE FROM schedules").execute(&pool).await.unwrap(); // 使用中の選択肢を無くす
+        let list = |options: serde_json::Value| options.as_array().unwrap().clone();
+        let saved = || async {
+            let json: String = sqlx::query_scalar("SELECT options_json FROM select_options WHERE option_type = 'targets'")
+                .fetch_one(&pool).await.unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let save = |options: &serde_json::Value, previous: &serde_json::Value| {
+            option_store::save(&pool, 1, OptionList {
+                stay: false,
+                option_type: "targets".to_string(),
+                options: list(options.clone()),
+                sort_order: None,
+                previous: Some(list(previous.clone())),
+                renamed: None,
+            })
+        };
+        let first = json!([{"label":"A","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        save(&first, &json!([])).await.unwrap();
+
+        // 古いアプリの画面には、直す前の親（A）が残り続ける。続けて名前を変えても、グループは保たれる
+        let z = json!([{"label":"Z","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        rename(&pool, 1, "targets", "A", "Z", list(z.clone()), list(first)).await.unwrap();
+        let y = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        rename(&pool, 1, "targets", "Z", "Y", list(y.clone()), list(z)).await.unwrap();
+        let expected = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"B"}]);
+        assert_eq!(saved().await, expected);
+        save(&y, &y).await.unwrap();
+        assert_eq!(saved().await, expected);
+
+        // 別の端末での変更は拒否する。名前を変えた親の、孫の親が変わった場合も含む
+        let moved = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"}]);
+        save(&moved, &expected).await.unwrap();
+        assert!(matches!(save(&y, &y).await, Err(StoreError::Changed)));
+        let without_y = json!([{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        assert!(matches!(save(&without_y, &y).await, Err(StoreError::Changed)));
+        assert_eq!(saved().await, moved);
+        let added = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"},{"label":"D"}]);
+        save(&added, &moved).await.unwrap();
+        assert!(matches!(save(&y, &y).await, Err(StoreError::Changed)));
+        save(&moved, &added).await.unwrap();
+
+        // 古い親が残っていても、関係のない選択肢の親が別の端末で変わっていれば拒否する
+        let known = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"P"},{"label":"P"}]);
+        let base = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"P"},{"label":"P"}]);
+        save(&base, &moved).await.unwrap();
+        save(&known, &known).await.unwrap();
+        assert_eq!(saved().await, base);
+        let other = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"},{"label":"P"}]);
+        save(&other, &base).await.unwrap();
+        let without_y = json!([{"label":"B","parent":"A"},{"label":"C","parent":"P"},{"label":"P"}]);
+        assert!(matches!(save(&without_y, &known).await, Err(StoreError::Changed)));
+        assert_eq!(saved().await, other);
+        save(&moved, &other).await.unwrap();
+
+        // 孫にまとめたあとも、続けて保存できる
+        let deep = json!([{"label":"P"},{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        save(&deep, &moved).await.unwrap();
+        let merged = json!([{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        rename(&pool, 1, "targets", "P", "R", list(merged.clone()), list(deep)).await.unwrap();
+        save(&merged, &merged).await.unwrap();
+        assert_eq!(saved().await, json!([{"label":"Q","parent":"R"},{"label":"R"}]));
+        // 別のグループの子にまとめ、4段目になった選択肢が外れたあとも同じ
+        let wide = json!([{"label":"W"},{"label":"X","parent":"W"},{"label":"P"},{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        save(&wide, &json!([{"label":"Q","parent":"R"},{"label":"R"}])).await.unwrap();
+        let merged = json!([{"label":"W"},{"label":"X","parent":"W"},{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        rename(&pool, 1, "targets", "P", "X", list(merged.clone()), list(wide)).await.unwrap();
+        save(&merged, &merged).await.unwrap();
+        let expected = json!([{"label":"W"},{"label":"X","parent":"W"},{"label":"Q","parent":"X"},{"label":"R"}]);
+        assert_eq!(saved().await, expected);
+        let y = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"}]);
+        save(&y, &expected).await.unwrap();
+
+        // 子をすべて消したあと、使われなくなったグループ名が画面に残っていても保存できる
+        let alone = json!([{"label":"Y","groupName":"G"}]);
+        save(&alone, &y).await.unwrap();
+        save(&alone, &alone).await.unwrap();
+        assert_eq!(saved().await, json!([{"label":"Y"}]));
     }
 
     #[tokio::test]

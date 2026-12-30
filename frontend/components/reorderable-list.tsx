@@ -5,6 +5,7 @@ import {
   Platform,
   ScrollView,
   StyleSheet,
+  Text,
   View,
   type LayoutChangeEvent,
   type ScrollViewProps,
@@ -13,6 +14,7 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 
 const EDGE_SIZE = 48; // 一覧の端からこの範囲に入ると、自動でスクロールする
+export const TREE_INDENT = 24; // 子の行の字下げ
 const MAX_SCROLL_SPEED = 0.8; // 自動スクロールの最高速度（px/ミリ秒）
 const MIN_SCROLL_DISTANCE = 6; // 端の項目をつまんだだけでスクロールしないための、最小の移動量
 
@@ -77,11 +79,24 @@ export function ReorderScrollView({ children, ...props }: ScrollViewProps) {
   );
 }
 
+export type DropTarget = { key: string; position: "before" | "after" | "onto" | "end" };
+
+// 親子のある一覧の並び替え。行の間に離すと移動、行の中央に重ねると、その行の子にする
+// ドラッグ中はほかの行を動かさず、入る位置を線で示す
+export type TreeReorder = {
+  blockSize: (key: string) => number; // 一緒に動かす行の数（自身と、すぐ下に続く子や孫）
+  // 離したときの結果。置けない場合や、変化が無い場合はnull
+  plan: (key: string, target: DropTarget) => { index: number; depth: number; hint?: string } | null;
+  onDrop: (key: string, target: DropTarget) => void;
+  onStep: (key: string, direction: -1 | 1) => void;
+};
+
 type ReorderListProps<T> = {
   items: T[];
   keyOf: (item: T) => string;
   disabled?: boolean;
-  onMove: (key: string, targetKey: string) => void; // keyの項目を、targetKeyの項目がある位置へ移す
+  onMove?: (key: string, targetKey: string) => void; // keyの項目を、targetKeyの項目がある位置へ移す
+  tree?: TreeReorder; // 渡すと、onMoveの代わりにこちらを使う
   renderItem: (item: T, handle: React.ReactNode) => React.ReactNode;
 };
 
@@ -89,6 +104,8 @@ type DragSession = {
   keys: string[];
   from: number;
   to: number;
+  blockSize: number;
+  drop: DropTarget | null; // treeのとき、今離すと入る位置
   rows: { y: number; height: number }[];
   startOffset: number;
   viewportTop: number | null; // 開始時の、スクロール枠の上端から見た項目の位置
@@ -97,17 +114,47 @@ type DragSession = {
   lastTime: number | null;
 };
 
-export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderItem }: ReorderListProps<T>) {
+type DragState = {
+  from: number;
+  to: number;
+  blockSize: number;
+  translate: number;
+  height: number;
+  line: { y: number; depth: number } | null; // treeのとき、入る位置を示す線
+  onto: string | null; // treeのとき、親にしようとしている行
+  hint?: string;
+};
+
+const GROUP_ZONE = 0.3; // 行の上下からこの割合を除いた中央に重ねると、子にする
+const END_ZONE = 4; // 一覧の一番下まで動かしたとみなす範囲
+
+// ドラッグ中の行の中心が、どの行のどこに重なっているか
+function findDrop(s: DragSession, center: number, tree: TreeReorder) {
+  const last = s.rows.length - 1;
+  const at = (i: number, position: DropTarget["position"]) => {
+    const drop: DropTarget = { key: s.keys[i], position };
+    const plan = tree.plan(s.keys[s.from], drop);
+    return plan && { drop, plan };
+  };
+  if (center >= s.rows[last].y + s.rows[last].height - END_ZONE) return at(last, "end");
+  const i = Math.max(0, s.rows.findIndex((row) => center < row.y + row.height));
+  if (i >= s.from && i < s.from + s.blockSize) return null;
+  const ratio = (center - s.rows[i].y) / s.rows[i].height;
+  const onto = ratio > GROUP_ZONE && ratio < 1 - GROUP_ZONE ? at(i, "onto") : null;
+  return onto ?? at(i, ratio < 0.5 ? "before" : "after");
+}
+
+export function ReorderList<T>({ items, keyOf, disabled = false, onMove, tree, renderItem }: ReorderListProps<T>) {
   const scroller = useContext(ScrollerContext);
   const heights = useRef(new Map<string, number>());
   const rowRefs = useRef(new Map<string, View>());
   const session = useRef<DragSession | null>(null);
-  const [drag, setDrag] = useState<{ from: number; to: number; translate: number; height: number } | null>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
 
   const keys = items.map(keyOf);
-  const latest = useRef({ keys, onMove, disabled });
+  const latest = useRef({ keys, onMove, tree, disabled });
   useEffect(() => {
-    latest.current = { keys, onMove, disabled };
+    latest.current = { keys, onMove, tree, disabled };
   });
 
   const update = useCallback(() => {
@@ -124,6 +171,33 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
             -row.height / 2 - s.viewportTop,
             Math.min(s.dy, scroller.getHeight() - row.height / 2 - s.viewportTop)
           );
+    const tree = latest.current.tree;
+    if (tree) {
+      const total = last.y + last.height;
+      // 一番上の行の前や、一番下の行の後ろにも置けるよう、中心が端に届くまで動かせるようにする
+      const treeTop = Math.max(-row.height / 2, Math.min(row.y + dy + scrolled, total - row.height / 2));
+      const found = findDrop(s, treeTop + row.height / 2, tree);
+      s.drop = found?.drop ?? null;
+      const onto = found?.drop.position === "onto" ? found.drop.key : null;
+      const line = found && !onto
+        ? { y: s.rows[found.plan.index]?.y ?? total, depth: found.plan.depth }
+        : null;
+      const translate = treeTop - row.y;
+      const next: DragState = {
+        from: s.from, to: s.from, blockSize: s.blockSize, translate, height: row.height, line, onto, hint: found?.plan.hint,
+      };
+      setDrag((prev) =>
+        prev &&
+        prev.translate === translate &&
+        prev.onto === onto &&
+        prev.hint === next.hint &&
+        prev.line?.y === line?.y &&
+        prev.line?.depth === line?.depth
+          ? prev
+          : next
+      );
+      return translate - scrolled;
+    }
     // 一覧（ステータスは枠）の外には出さない
     const top = Math.max(
       s.rows[0].y,
@@ -139,7 +213,7 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
     setDrag((prev) =>
       prev && prev.from === s.from && prev.to === to && prev.translate === translate
         ? prev
-        : { from: s.from, to, translate, height: row.height }
+        : { from: s.from, to, blockSize: 1, translate, height: row.height, line: null, onto: null }
     );
     return translate - scrolled; // 画面上での移動量
   }, [scroller]);
@@ -159,8 +233,11 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
         current.keys.every(
           (key, i) => key === s.keys[i] && Math.abs((heights.current.get(key) ?? 0) - s.rows[i].height) < 1
         );
-      if (commit && unchanged && !current.disabled && s.to !== s.from) {
-        current.onMove(s.keys[s.from], s.keys[s.to]);
+      if (!commit || !unchanged || current.disabled) return;
+      if (current.tree) {
+        if (s.drop) current.tree.onDrop(s.keys[s.from], s.drop);
+      } else if (s.to !== s.from) {
+        current.onMove?.(s.keys[s.from], s.keys[s.to]);
       }
     },
     [scroller]
@@ -187,6 +264,8 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
         keys: current.keys,
         from,
         to: from,
+        blockSize: current.tree?.blockSize(key) ?? 1,
+        drop: null,
         rows,
         startOffset: scroller.getOffset(),
         viewportTop: null,
@@ -243,8 +322,13 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
   // 読み上げやキーボードの操作で1つずつ動かす
   const step = useCallback((key: string, direction: -1 | 1) => {
     const current = latest.current;
+    if (session.current || current.disabled) return;
+    if (current.tree) {
+      current.tree.onStep(key, direction);
+      return;
+    }
     const target = current.keys[current.keys.indexOf(key) + direction];
-    if (!session.current && !current.disabled && target !== undefined) current.onMove(key, target);
+    if (target !== undefined) current.onMove?.(key, target);
   }, []);
 
   // ドラッグ中は位置だけが変わるため、項目の中身は描き直さない
@@ -264,8 +348,9 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
     <View>
       {keys.map((key, i) => {
         let translateY = 0;
+        const isDragged = !!drag && i >= drag.from && i < drag.from + drag.blockSize;
         if (drag) {
-          if (i === drag.from) translateY = drag.translate;
+          if (isDragged) translateY = drag.translate;
           else if (i > drag.from && i <= drag.to) translateY = -drag.height;
           else if (i < drag.from && i >= drag.to) translateY = drag.height;
         }
@@ -280,12 +365,23 @@ export function ReorderList<T>({ items, keyOf, disabled = false, onMove, renderI
             onLayout={(e: LayoutChangeEvent) => {
               heights.current.set(key, e.nativeEvent.layout.height);
             }}
-            style={[{ transform: [{ translateY }] }, drag?.from === i && styles.dragged]}
+            style={[{ transform: [{ translateY }] }, isDragged && styles.dragged, isDragged && !!tree && styles.draggedInTree, drag?.onto === key && styles.dropOnto]}
           >
             {contents[i]}
+            {drag?.from === i && !!drag.hint && (
+              <View style={styles.hint} pointerEvents="none">
+                <Text style={styles.hintText} numberOfLines={1}>{drag.hint}</Text>
+              </View>
+            )}
           </View>
         );
       })}
+      {drag?.line && (
+        <View
+          pointerEvents="none"
+          style={[styles.dropLine, { top: Math.max(0, drag.line.y - 5), left: drag.line.depth * TREE_INDENT }]}
+        />
+      )}
     </View>
   );
 }
@@ -377,6 +473,20 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.18,
     shadowRadius: 6,
     shadowOffset: { width: 0, height: 2 },
+  },
+  draggedInTree: { opacity: 0.85 }, // 重ねた行が見えるよう、少し透かす
+  dropOnto: { backgroundColor: "#DBEAFE", borderRadius: 3 },
+  dropLine: { position: "absolute", right: 0, height: 2, borderRadius: 1, backgroundColor: "#3B82F6", zIndex: 2, elevation: 5 },
+  hint: { position: "absolute", right: 4, top: 0, bottom: 8, maxWidth: "65%", justifyContent: "center" },
+  hintText: {
+    overflow: "hidden",
+    borderRadius: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    backgroundColor: "#2563EB",
+    color: "#ffffff",
+    fontSize: 12,
+    fontWeight: "600",
   },
   handle: {
     width: 32,

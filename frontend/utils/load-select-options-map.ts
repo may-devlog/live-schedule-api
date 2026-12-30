@@ -2,11 +2,14 @@
 
 import { loadSelectOptions, loadStaySelectOptions, loadSelectOptionsSortOrder } from "./select-options-storage";
 import { sortByOrder } from "../types/select-option";
+import { buildGroupNameMap, buildParentMap } from "./option-parent";
 import { sortByKanaOrder } from "./kana-reading";
 
 export type SelectOptionsMap = {
   orderMap: Map<string, Map<string, number>>;
   sortOrderMap: Map<string, string>; // 'kana' または 'custom'
+  performerParents: Map<string, string>; // 出演者・お目当ての、子の名前 → 親の名前
+  performerGroupNames: Map<string, string>; // 出演者・お目当ての、親の名前 → 変更されたグループ名
 };
 
 export async function loadSelectOptionsMap(
@@ -109,6 +112,6 @@ export async function loadSelectOptionsMap(
   });
   orderMap.set("stay_status", stayStatusOrder);
 
-  return { orderMap, sortOrderMap };
+  return { orderMap, sortOrderMap, performerParents: buildParentMap(targets), performerGroupNames: buildGroupNameMap(targets) };
 }
 

@@ -2,6 +2,7 @@ mod apple_billing;
 mod google_play_billing;
 mod share_moderation;
 mod billing_attempts;
+mod option_parent;
 mod option_rename;
 mod option_store;
 mod option_usage;
@@ -7651,6 +7652,7 @@ async fn save_select_options(
             options: payload.options,
             sort_order: Some(payload.sort_order.unwrap_or_else(|| "custom".to_string())),
             previous: payload.previous,
+            renamed: None,
         },
     )
     .await
@@ -7916,6 +7918,7 @@ async fn save_stay_select_options(
             options: payload.options,
             sort_order: None,
             previous: payload.previous,
+            renamed: None,
         },
     )
     .await
