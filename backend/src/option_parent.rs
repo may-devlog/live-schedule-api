@@ -84,13 +84,21 @@ pub fn restore_saved(options: &mut [Value], previous: &mut [Value], saved: &[Val
     let removed = |key: &str| -> HashSet<&str> {
         before.iter().zip(&expected).filter(|(a, b)| text(a, key) != text(b, key)).map(|(a, _)| label_of(a)).collect()
     };
-    // 親が外れる選択肢と、その下にある選択肢
+    // 保存済みの一覧で、画面が持つ親の下に置けるか
+    let fits = |option: &Value| {
+        let mut list = saved.to_vec();
+        for item in list.iter_mut().filter(|o| label_of(o) == label_of(option)) {
+            item["parent"] = option["parent"].clone();
+        }
+        normalize(&mut list);
+        find(&list, label_of(option)).is_some_and(|o| text(o, "parent").is_some())
+    };
+    // 親が外れる選択肢。その下にある選択肢は、統合で上下が入れ替わるなどして、サーバーが親を変えた場合だけ含める
+    // 今も同じ親の下に置けるなら、親が違うのは別の端末での変更なので、含めない
     let mut parents = removed("parent");
-    for _ in 0..MAX_DEPTH {
-        let below = before.iter().filter(|o| text(o, "parent").is_some_and(|p| parents.contains(p))).map(label_of);
-        let below: Vec<&str> = below.collect();
-        parents.extend(below);
-    }
+    let below = before.iter().filter(|o| text(o, "parent").is_some_and(|p| parents.contains(p)) && !fits(o)).map(label_of);
+    let below: Vec<&str> = below.collect();
+    parents.extend(below);
     // 子がいるかどうかで残るかが決まるため、子の親が変わる選択肢も含める
     let mut names = removed("groupName");
     names.extend(before.iter().filter(|o| parents.contains(label_of(o))).filter_map(|o| text(o, "parent")));

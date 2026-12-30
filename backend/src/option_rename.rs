@@ -273,10 +273,12 @@ mod tests {
         save(&y, &y).await.unwrap();
         assert_eq!(saved().await, expected);
 
-        // 別の端末での親の変更は上書きせず、選択肢の追加は今までどおり拒否する
+        // 別の端末での変更は拒否する。名前を変えた親の、孫の親が変わった場合も含む
         let moved = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"}]);
         save(&moved, &expected).await.unwrap();
-        save(&y, &y).await.unwrap();
+        assert!(matches!(save(&y, &y).await, Err(StoreError::Changed)));
+        let without_y = json!([{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        assert!(matches!(save(&without_y, &y).await, Err(StoreError::Changed)));
         assert_eq!(saved().await, moved);
         let added = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"},{"label":"D"}]);
         save(&added, &moved).await.unwrap();
@@ -303,7 +305,16 @@ mod tests {
         rename(&pool, 1, "targets", "P", "R", list(merged.clone()), list(deep)).await.unwrap();
         save(&merged, &merged).await.unwrap();
         assert_eq!(saved().await, json!([{"label":"Q","parent":"R"},{"label":"R"}]));
-        save(&y, &json!([{"label":"Q","parent":"R"},{"label":"R"}])).await.unwrap();
+        // 別のグループの子にまとめ、4段目になった選択肢が外れたあとも同じ
+        let wide = json!([{"label":"W"},{"label":"X","parent":"W"},{"label":"P"},{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        save(&wide, &json!([{"label":"Q","parent":"R"},{"label":"R"}])).await.unwrap();
+        let merged = json!([{"label":"W"},{"label":"X","parent":"W"},{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        rename(&pool, 1, "targets", "P", "X", list(merged.clone()), list(wide)).await.unwrap();
+        save(&merged, &merged).await.unwrap();
+        let expected = json!([{"label":"W"},{"label":"X","parent":"W"},{"label":"Q","parent":"X"},{"label":"R"}]);
+        assert_eq!(saved().await, expected);
+        let y = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"}]);
+        save(&y, &expected).await.unwrap();
 
         // 子をすべて消したあと、使われなくなったグループ名が画面に残っていても保存できる
         let alone = json!([{"label":"Y","groupName":"G"}]);
