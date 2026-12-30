@@ -74,9 +74,7 @@ export default function YearScreen() {
       const errorText = await res.text();
       console.error("[YearScreen] Failed to fetch schedules:", res.status, errorText);
       if (res.status === 401) {
-        // 認証エラーの場合はログアウト
-        const { logout } = await import("../../contexts/AuthContext");
-        logout();
+        // 期限切れなどのトークンの破棄（ログアウト）はauthenticatedFetchが行うため、ここでは文言だけを出す
         throw new Error("認証に失敗しました。再度ログインしてください。");
       }
       throw new Error(`status: ${res.status} - ${errorText}`);
