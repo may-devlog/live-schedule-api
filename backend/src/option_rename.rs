@@ -283,6 +283,28 @@ mod tests {
         assert!(matches!(save(&y, &y).await, Err(StoreError::Changed)));
         save(&moved, &added).await.unwrap();
 
+        // 古い親が残っていても、関係のない選択肢の親が別の端末で変わっていれば拒否する
+        let known = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"P"},{"label":"P"}]);
+        let base = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"P"},{"label":"P"}]);
+        save(&base, &moved).await.unwrap();
+        save(&known, &known).await.unwrap();
+        assert_eq!(saved().await, base);
+        let other = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"},{"label":"P"}]);
+        save(&other, &base).await.unwrap();
+        let without_y = json!([{"label":"B","parent":"A"},{"label":"C","parent":"P"},{"label":"P"}]);
+        assert!(matches!(save(&without_y, &known).await, Err(StoreError::Changed)));
+        assert_eq!(saved().await, other);
+        save(&moved, &other).await.unwrap();
+
+        // 孫にまとめたあとも、続けて保存できる
+        let deep = json!([{"label":"P"},{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        save(&deep, &moved).await.unwrap();
+        let merged = json!([{"label":"Q","parent":"P","groupName":"H"},{"label":"R","parent":"Q"}]);
+        rename(&pool, 1, "targets", "P", "R", list(merged.clone()), list(deep)).await.unwrap();
+        save(&merged, &merged).await.unwrap();
+        assert_eq!(saved().await, json!([{"label":"Q","parent":"R"},{"label":"R"}]));
+        save(&y, &json!([{"label":"Q","parent":"R"},{"label":"R"}])).await.unwrap();
+
         // 子をすべて消したあと、使われなくなったグループ名が画面に残っていても保存できる
         let alone = json!([{"label":"Y","groupName":"G"}]);
         save(&alone, &y).await.unwrap();

@@ -68,36 +68,51 @@ pub fn keep_saved(options: &mut [Value], saved: &[Value]) {
 }
 
 // 親子関係を知らない古いアプリは、名前の変更や削除のあとも、サーバーが直す前の親とグループ名を持ち続ける
-// その一覧（previous）には規則に合わない値が残るため、見つけたら保存済みの値に置き換える
-// 画面が変えた値はそのまま残す。renamedは、同時に名前を変える選択肢の変更前と変更後の名前
+// その一覧（previous）に残る規則に合わない値と、その影響を受ける値だけを、保存済みの値に置き換える
+// 他の値は、別の端末での変更を見つけられるようそのまま残す。画面が変えた値も残す
+// renamedは、同時に名前を変える選択肢の変更前と変更後の名前
 pub fn restore_saved(options: &mut [Value], previous: &mut [Value], saved: &[Value], renamed: Option<(&str, &str)>) {
-    let mut expected = previous.to_vec();
-    normalize(&mut expected);
-    if previous.iter().zip(&expected).all(|(a, b)| is_same(a, b)) {
-        return;
+    fn label_of(option: &Value) -> &str {
+        option["label"].as_str().unwrap_or_default()
     }
     fn find<'a>(list: &'a [Value], label: &str) -> Option<&'a Value> {
-        list.iter().find(|o| o["label"].as_str() == Some(label))
+        list.iter().find(|o| label_of(o) == label)
     }
+    let before = previous.to_vec();
+    let mut expected = before.clone();
+    normalize(&mut expected);
+    let removed = |key: &str| -> HashSet<&str> {
+        before.iter().zip(&expected).filter(|(a, b)| text(a, key) != text(b, key)).map(|(a, _)| label_of(a)).collect()
+    };
+    // 親が外れる選択肢と、その下にある選択肢
+    let mut parents = removed("parent");
+    for _ in 0..MAX_DEPTH {
+        let below = before.iter().filter(|o| text(o, "parent").is_some_and(|p| parents.contains(p))).map(label_of);
+        let below: Vec<&str> = below.collect();
+        parents.extend(below);
+    }
+    // 子がいるかどうかで残るかが決まるため、子の親が変わる選択肢も含める
+    let mut names = removed("groupName");
+    names.extend(before.iter().filter(|o| parents.contains(label_of(o))).filter_map(|o| text(o, "parent")));
+
     let restore = |option: &mut Value, label: &str| {
-        let Some(known) = find(saved, label) else { return };
-        for key in KEYS {
-            option[key] = known[key].clone();
+        let (Some(screen), Some(known)) = (find(&before, label), find(saved, label)) else { return };
+        for (key, labels) in [("parent", &parents), ("groupName", &names)] {
+            if labels.contains(label) && text(option, key) == text(screen, key) {
+                option[key] = known[key].clone();
+            }
         }
     };
     for option in options {
-        let label = option["label"].as_str().unwrap_or_default().to_string();
-        // 変更後の名前が一覧に無ければ、変更前の名前の選択肢にあたる
-        let label = match renamed {
-            Some((from, to)) if label == to && find(previous, to).is_none() => from.to_string(),
-            _ => label,
-        };
-        if find(previous, &label).is_some_and(|known| is_same(option, known)) {
-            restore(option, &label);
+        let label = label_of(option).to_string();
+        match renamed {
+            // 変更後の名前が一覧に無ければ、変更前の名前の選択肢にあたる
+            Some((from, to)) if label == to && find(&before, to).is_none() => restore(option, from),
+            _ => restore(option, &label),
         }
     }
     for option in previous {
-        let label = option["label"].as_str().unwrap_or_default().to_string();
+        let label = label_of(option).to_string();
         restore(option, &label);
     }
 }
