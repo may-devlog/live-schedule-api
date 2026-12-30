@@ -2,6 +2,7 @@
 // AsyncStorageを動的インポートで循環依存を回避
 import type { SelectOption } from "../types/select-option";
 import { throwIfConflict } from "./option-save-error";
+import { normalizeParents } from "./option-parent";
 import { normalizeStatusOptions } from "./status-group";
 // 動的インポートで循環依存を回避（authenticatedFetch, getApiUrl）
 
@@ -220,6 +221,23 @@ export async function loadSelectOptions(
   return key === "STATUSES" ? normalizeStatusOptions(options, "live") : options;
 }
 
+// 親とグループ名だけを、キャッシュ済みの同じ名前の選択肢のものに置き換える
+function withCachedGroups(options: SelectOption[], cached: string | null): SelectOption[] {
+  let known: SelectOption[] = [];
+  try {
+    const parsed = JSON.parse(cached ?? "[]");
+    if (Array.isArray(parsed)) known = parsed;
+  } catch {
+    // 壊れたキャッシュは無いものとして扱う
+  }
+  return normalizeParents(
+    options.map(({ parent, groupName, ...rest }) => {
+      const own = known.find((opt) => opt?.label === rest.label);
+      return { ...rest, ...(own?.parent && { parent: own.parent }), ...(own?.groupName && { groupName: own.groupName }) };
+    })
+  );
+}
+
 async function loadStoredSelectOptions(
   key: keyof typeof STORAGE_KEYS,
   shareId?: string
@@ -256,8 +274,10 @@ async function loadStoredSelectOptions(
           const merged = mergeOptionsWithDefaults(options, defaultOptions);
           console.log(`[SelectOptions] Merged ${merged.length} options for ${key}:`, merged.map(opt => ({ label: opt.label, order: opt.order })));
           // データベースに保存されている場合は、ローカルストレージにも保存（キャッシュ）
-          // 共有ページの分は、色の表示にだけ使う。自分の一覧に他の人のグループが混ざらないよう、親とグループ名は除く
-          const cached = shareId ? merged.map(({ parent, groupName, ...rest }) => rest) : merged;
+          // 共有ページの分は、色の表示にだけ使う。自分のグループが消えたり、他の人のグループが混ざったりしないようにする
+          const cached = shareId
+            ? withCachedGroups(merged, await AsyncStorage.getItem(STORAGE_KEYS[key]))
+            : merged;
           await AsyncStorage.setItem(STORAGE_KEYS[key], JSON.stringify(cached));
           // sort_orderも保存
           await AsyncStorage.setItem(`${STORAGE_KEYS[key]}_sort_order`, sortOrder);

@@ -270,10 +270,11 @@ export function NotionMultiSelect({
       const opened = openCount.current;
       // 選んだ親が、まだ決定していない移動などを前提にしている場合は、保存済みの親のままにする
       // 選んだ親は他の編集と一緒に画面に残り、「決定」で保存される
-      const savedParent = options.find((opt) => opt.label === oldLabel)?.parent ?? null;
+      // グループ名も、まだ決定していない移動で子がいなくなって消えた場合は、保存済みのままにする
+      const saved = options.find((opt) => opt.label === oldLabel);
       const savedOptions = editPerformer(options, oldLabel, newLabel, newOptionColor, {
-        ...newGroup,
-        parent: isUsableParent(options, oldLabel, newOptionParent) ? newOptionParent : savedParent,
+        parent: isUsableParent(options, oldLabel, newOptionParent) ? newOptionParent : saved?.parent ?? null,
+        groupName: hasChildren(oldLabel) ? newGroupName : saved?.groupName,
       });
       setIsRenaming(true);
       const renamed = await renameOption({
