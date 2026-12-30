@@ -256,7 +256,9 @@ async function loadStoredSelectOptions(
           const merged = mergeOptionsWithDefaults(options, defaultOptions);
           console.log(`[SelectOptions] Merged ${merged.length} options for ${key}:`, merged.map(opt => ({ label: opt.label, order: opt.order })));
           // データベースに保存されている場合は、ローカルストレージにも保存（キャッシュ）
-          await AsyncStorage.setItem(STORAGE_KEYS[key], JSON.stringify(merged));
+          // 共有ページの分は、色の表示にだけ使う。自分の一覧に他の人のグループが混ざらないよう、親とグループ名は除く
+          const cached = shareId ? merged.map(({ parent, groupName, ...rest }) => rest) : merged;
+          await AsyncStorage.setItem(STORAGE_KEYS[key], JSON.stringify(cached));
           // sort_orderも保存
           await AsyncStorage.setItem(`${STORAGE_KEYS[key]}_sort_order`, sortOrder);
           return merged;
@@ -267,7 +269,8 @@ async function loadStoredSelectOptions(
     }
 
     // データベースにない場合は、ローカルストレージから読み込む
-    const stored = await AsyncStorage.getItem(STORAGE_KEYS[key]);
+    // キャッシュは誰の一覧かを区別しないため、共有ページでは使わない
+    const stored = shareId ? null : await AsyncStorage.getItem(STORAGE_KEYS[key]);
     if (stored) {
       const parsed = JSON.parse(stored);
       // 既存のデータが文字列配列の場合は変換

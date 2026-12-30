@@ -7652,6 +7652,7 @@ async fn save_select_options(
             options: payload.options,
             sort_order: Some(payload.sort_order.unwrap_or_else(|| "custom".to_string())),
             previous: payload.previous,
+            renamed: None,
         },
     )
     .await
@@ -7917,6 +7918,7 @@ async fn save_stay_select_options(
             options: payload.options,
             sort_order: None,
             previous: payload.previous,
+            renamed: None,
         },
     )
     .await

@@ -67,10 +67,56 @@ pub fn keep_saved(options: &mut [Value], saved: &[Value]) {
     }
 }
 
-// 親の名前を変えたとき、子の参照も合わせる（画面が合わせていれば何もしない）
-pub fn rename(options: &mut [Value], from: &str, to: &str) {
+// 親子関係を知らない古いアプリは、名前の変更や削除のあとも、サーバーが直す前の親とグループ名を持ち続ける
+// その一覧（previous）には規則に合わない値が残るため、見つけたら保存済みの値に置き換える
+// 画面が変えた値はそのまま残す。renamedは、同時に名前を変える選択肢の変更前と変更後の名前
+pub fn restore_saved(options: &mut [Value], previous: &mut [Value], saved: &[Value], renamed: Option<(&str, &str)>) {
+    let mut expected = previous.to_vec();
+    normalize(&mut expected);
+    if previous.iter().zip(&expected).all(|(a, b)| is_same(a, b)) {
+        return;
+    }
+    fn find<'a>(list: &'a [Value], label: &str) -> Option<&'a Value> {
+        list.iter().find(|o| o["label"].as_str() == Some(label))
+    }
+    let restore = |option: &mut Value, label: &str| {
+        let Some(known) = find(saved, label) else { return };
+        for key in KEYS {
+            option[key] = known[key].clone();
+        }
+    };
     for option in options {
-        if text(option, "parent") == Some(from) {
+        let label = option["label"].as_str().unwrap_or_default().to_string();
+        // 変更後の名前が一覧に無ければ、変更前の名前の選択肢にあたる
+        let label = match renamed {
+            Some((from, to)) if label == to && find(previous, to).is_none() => from.to_string(),
+            _ => label,
+        };
+        if find(previous, &label).is_some_and(|known| is_same(option, known)) {
+            restore(option, &label);
+        }
+    }
+    for option in previous {
+        let label = option["label"].as_str().unwrap_or_default().to_string();
+        restore(option, &label);
+    }
+}
+
+// 親の名前を変えたとき、子の参照も合わせる（画面が合わせていれば何もしない）
+// 自身の下にある選択肢にまとめた場合は、まとめる先を自身のいた位置へ引き上げる
+pub fn rename(options: &mut [Value], previous: &[Value], from: &str, to: &str) {
+    let parent_in = |list: &[Value], label: &str| {
+        list.iter().find(|o| o["label"].as_str() == Some(label)).and_then(|o| Some(text(o, "parent")?.to_string()))
+    };
+    let mut ancestor = parent_in(options, to);
+    for _ in 1..=MAX_DEPTH {
+        ancestor = ancestor.and_then(|label| if label == from { Some(label) } else { parent_in(options, &label) });
+    }
+    let is_lifted = ancestor.as_deref() == Some(from);
+    for option in options {
+        if is_lifted && option["label"].as_str() == Some(to) {
+            option["parent"] = Value::from(parent_in(previous, from));
+        } else if text(option, "parent") == Some(from) {
             option["parent"] = Value::from(to);
         }
     }
@@ -111,5 +157,26 @@ mod tests {
             json!([{"label":"P","groupName":"G"},{"label":"C","parent":"P"},
                 {"label":"Q"},{"label":"D","parent":"Q"},{"label":"R"},{"label":"E","parent":"R"}])
         );
+    }
+
+    #[test]
+    fn lifts_the_target_when_merged_into_a_descendant() {
+        // 古いアプリは、消えた親への参照を残したまま送ってくる
+        let previous = json!([{"label":"P"},{"label":"A","parent":"P"},{"label":"B","parent":"A"}]);
+        let mut options = json!([{"label":"P"},{"label":"B","parent":"A"}]);
+        rename(options.as_array_mut().unwrap(), previous.as_array().unwrap(), "A", "B");
+        assert_eq!(normalized(options), json!([{"label":"P"},{"label":"B","parent":"P"}]));
+
+        let previous = json!([{"label":"A"},{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        for (to, sent, expected) in [
+            ("B", json!([{"label":"B","parent":"A"},{"label":"C","parent":"B"}]), json!([{"label":"B"},{"label":"C","parent":"B"}])),
+            ("C", json!([{"label":"B","parent":"A"},{"label":"C","parent":"B"}]), json!([{"label":"B","parent":"C"},{"label":"C"}])),
+        ] {
+            // 今のアプリが直してから送った場合も、結果は変わらない
+            for mut options in [sent, expected.clone()] {
+                rename(options.as_array_mut().unwrap(), previous.as_array().unwrap(), "A", to);
+                assert_eq!(normalized(options), expected);
+            }
+        }
     }
 }

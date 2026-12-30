@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Pool, Sqlite};
 
 use crate::{
-    option_parent,
     option_store::{self, OptionList, StoreError},
     option_usage::refers_to,
     AuthenticatedUser, ErrorResponse,
@@ -91,7 +90,7 @@ async fn rename(
     name: &str,
     from: &str,
     to: &str,
-    mut options: Vec<serde_json::Value>,
+    options: Vec<serde_json::Value>,
     previous: Vec<serde_json::Value>,
 ) -> Result<u64, StoreError> {
     let Some(column) = column(name) else {
@@ -103,7 +102,6 @@ async fn rename(
     let mut fields = vec![column.field];
     if name == "targets" {
         fields.push("lineup");
-        option_parent::rename(&mut options, from, to);
     }
     let owner = if column.table == "schedules" {
         "user_id = ?"
@@ -140,6 +138,7 @@ async fn rename(
         options,
         sort_order: None,
         previous: Some(previous),
+        renamed: Some((from.to_string(), to.to_string())),
     };
     option_store::write(&mut tx, user_id, list).await?;
     tx.commit().await?;
@@ -239,6 +238,56 @@ mod tests {
         let (json,): (String,) = sqlx::query_as("SELECT options_json FROM select_options WHERE option_type = 'targets'")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(json, r#"[{"label":"Z"},{"label":"B","parent":"Z"}]"#);
+    }
+
+    #[tokio::test]
+    async fn accepts_the_next_save_from_an_app_that_keeps_old_parents() {
+        let pool = pool().await;
+        sqlx::query("DELETE FROM schedules").execute(&pool).await.unwrap(); // 使用中の選択肢を無くす
+        let list = |options: serde_json::Value| options.as_array().unwrap().clone();
+        let saved = || async {
+            let json: String = sqlx::query_scalar("SELECT options_json FROM select_options WHERE option_type = 'targets'")
+                .fetch_one(&pool).await.unwrap();
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let save = |options: &serde_json::Value, previous: &serde_json::Value| {
+            option_store::save(&pool, 1, OptionList {
+                stay: false,
+                option_type: "targets".to_string(),
+                options: list(options.clone()),
+                sort_order: None,
+                previous: Some(list(previous.clone())),
+                renamed: None,
+            })
+        };
+        let first = json!([{"label":"A","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        save(&first, &json!([])).await.unwrap();
+
+        // 古いアプリの画面には、直す前の親（A）が残り続ける。続けて名前を変えても、グループは保たれる
+        let z = json!([{"label":"Z","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        rename(&pool, 1, "targets", "A", "Z", list(z.clone()), list(first)).await.unwrap();
+        let y = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"A"},{"label":"C","parent":"B"}]);
+        rename(&pool, 1, "targets", "Z", "Y", list(y.clone()), list(z)).await.unwrap();
+        let expected = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"B"}]);
+        assert_eq!(saved().await, expected);
+        save(&y, &y).await.unwrap();
+        assert_eq!(saved().await, expected);
+
+        // 別の端末での親の変更は上書きせず、選択肢の追加は今までどおり拒否する
+        let moved = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"}]);
+        save(&moved, &expected).await.unwrap();
+        save(&y, &y).await.unwrap();
+        assert_eq!(saved().await, moved);
+        let added = json!([{"label":"Y","groupName":"G"},{"label":"B","parent":"Y"},{"label":"C","parent":"Y"},{"label":"D"}]);
+        save(&added, &moved).await.unwrap();
+        assert!(matches!(save(&y, &y).await, Err(StoreError::Changed)));
+        save(&moved, &added).await.unwrap();
+
+        // 子をすべて消したあと、使われなくなったグループ名が画面に残っていても保存できる
+        let alone = json!([{"label":"Y","groupName":"G"}]);
+        save(&alone, &y).await.unwrap();
+        save(&alone, &alone).await.unwrap();
+        assert_eq!(saved().await, json!([{"label":"Y"}]));
     }
 
     #[tokio::test]

@@ -66,6 +66,11 @@ export function canBeParent(options: SelectOption[], label: string | null, paren
   return !subtree.includes(parent) && depthOf(options, parent) + 1 + height <= MAX_DEPTH;
 }
 
+// フォームで選んだ親を、今の一覧でも使えるか。選んだあとの移動や削除で、使えなくなることがある
+export function isUsableParent(options: SelectOption[], label: string | null, parent: string | null): boolean {
+  return parent === null || (options.some((opt) => opt.label === parent) && canBeParent(options, label, parent));
+}
+
 const renumber = (options: SelectOption[]) => options.map((opt, i) => ({ ...opt, order: i }));
 
 // 選択肢の親（nullで外す）などを変える。並びは変わらず、表示するときに親の下へ集まる

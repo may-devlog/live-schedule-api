@@ -43,6 +43,7 @@ pub struct OptionList {
     pub sort_order: Option<String>, // Noneなら保存済みの設定のまま（宿泊には保存先が無い）
     // 画面が変更前に持っていた一覧。Noneは、これを送らない古いアプリからの保存で、一覧の照合はしない
     pub previous: Option<Vec<Value>>,
+    pub renamed: Option<(String, String)>, // 名前の変更なら、変更前と変更後の名前
 }
 
 // 確認してから書き込むまでの間に他の保存が入らないよう、最初に書き込みのロックを取る
@@ -100,6 +101,15 @@ pub async fn write(conn: &mut SqliteConnection, user_id: i64, mut list: OptionLi
         .and_then(|(json,)| serde_json::from_str(&json).ok())
         .unwrap_or_default();
 
+    if let (false, "targets", Some(previous)) = (list.stay, list.option_type.as_str(), &mut list.previous) {
+        let renamed = list.renamed.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
+        if exists {
+            option_parent::restore_saved(&mut list.options, previous, &saved, renamed);
+        }
+        if let Some((from, to)) = renamed {
+            option_parent::rename(&mut list.options, previous, from, to);
+        }
+    }
     if let Some(previous) = &list.previous {
         if exists && !is_same_list(&saved, previous) {
             return Err(StoreError::Changed);
@@ -161,6 +171,7 @@ mod tests {
             options: options(names),
             sort_order: None,
             previous: previous.map(options),
+            renamed: None,
         }
     }
 

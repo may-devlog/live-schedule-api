@@ -25,6 +25,7 @@ import {
   canBeParent,
   depthOf,
   editPerformer,
+  isUsableParent,
   normalizeParents,
   planDrop,
   setGroup,
@@ -191,6 +192,12 @@ export function NotionMultiSelect({
     setNewGroupName("");
   };
 
+  // 選んだ親が使えなくなっていたら、今の親に戻して知らせる
+  const rejectParent = () => {
+    setNewOptionParent(editingLabel === null ? null : parentOf(editingLabel));
+    notifySaveError(null, "選んだ親は、並び替えや削除によって選べなくなりました。親を確認してから、もう一度お試しください。");
+  };
+
   const handleAddOption = () => {
     if (!newOptionText.trim() || busy) return;
 
@@ -200,6 +207,8 @@ export function NotionMultiSelect({
       Alert.alert("エラー", "同じ名前の選択肢が既に存在します");
       return;
     }
+
+    if (!isUsableParent(tempOptions, null, newOptionParent)) return rejectParent();
 
     const newOption: SelectOption = {
       label: trimmed,
@@ -235,6 +244,9 @@ export function NotionMultiSelect({
       setEditingLabel(null); // 編集中に一覧から無くなった
       return;
     }
+    // 既にある名前にまとめる場合、選んだ親は使われない
+    const isMerge = newLabel !== oldLabel && tempOptions.some((opt) => opt.label === newLabel);
+    if (!isMerge && !isUsableParent(tempOptions, oldLabel, newOptionParent)) return rejectParent();
     const newGroup = { parent: newOptionParent, groupName: newGroupName };
     const updatedOptions = editPerformer(tempOptions, oldLabel, newLabel, newOptionColor, newGroup);
 
@@ -256,7 +268,13 @@ export function NotionMultiSelect({
       // 名前が変わる場合は、登録済みのデータも合わせてその場で変更する
       // まだ決定していない他の追加や削除は一緒に保存しないよう、保存済みの一覧を元にする
       const opened = openCount.current;
-      const savedOptions = editPerformer(options, oldLabel, newLabel, newOptionColor, newGroup);
+      // 選んだ親が、まだ決定していない移動などを前提にしている場合は、保存済みの親のままにする
+      // 選んだ親は他の編集と一緒に画面に残り、「決定」で保存される
+      const savedParent = options.find((opt) => opt.label === oldLabel)?.parent ?? null;
+      const savedOptions = editPerformer(options, oldLabel, newLabel, newOptionColor, {
+        ...newGroup,
+        parent: isUsableParent(options, oldLabel, newOptionParent) ? newOptionParent : savedParent,
+      });
       setIsRenaming(true);
       const renamed = await renameOption({
         column: "TARGETS",
@@ -376,6 +394,10 @@ export function NotionMultiSelect({
     if (!updatedOptions || busy) return;
     setTempOptions(updatedOptions);
     setDisplayedOptions(updatedOptions); // 離した直後に元の並びが見えないよう、同時に反映する
+    // 編集中の選択肢を動かしたときや、選んだ親が使えなくなったときは、入力欄の親を今の親に合わせる
+    const moved = updatedOptions.find((opt) => opt.label === editingLabel)?.parent ?? null;
+    const isMoved = editingLabel !== null && moved !== parentOf(editingLabel);
+    if (isMoved || !isUsableParent(updatedOptions, editingLabel, newOptionParent)) setNewOptionParent(moved);
     // モーダルを閉じないように、onOptionsChangeは呼ばない（モーダルを閉じる時に呼ぶ）
   };
 
